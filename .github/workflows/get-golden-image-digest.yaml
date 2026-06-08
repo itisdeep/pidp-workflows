@@ -1,0 +1,123 @@
+---
+name: PIDP Get Golden Image Digest
+
+run-name: ${{ github.workflow }}
+
+# Reusable workflow to extract and fetch the digest of a golden Docker image.
+#
+# Purpose:
+#   - Extracts the base image from a Dockerfile
+#   - Fetches the latest digest from Docker Hub
+#
+# Used by:
+#   - check-golden-image.yaml: To detect when golden images are updated
+#   - build-*.yaml runtime workflows: To update the stored digest after successful builds
+#
+# Outputs:
+#   - golden-image: The image reference (e.g., pexagroup/dhi-eclipse-temurin:21_pidp)
+#   - digest: The SHA256 digest of the image (e.g., sha256:abc123...)
+
+on:
+  workflow_call:
+    inputs:
+      dockerfile-path:
+        type: string
+        description: 'Path to the Dockerfile'
+        default: "./Dockerfile"
+      strict:
+        type: boolean
+        description: 'If true, fail when no golden image is found. If false, exit gracefully.'
+        default: true
+    outputs:
+      golden-image:
+        description: 'The golden image reference (empty if not a golden image)'
+        value: ${{ jobs.get-digest.outputs.golden-image }}
+      digest:
+        description: 'The digest of the golden image (empty if not found)'
+        value: ${{ jobs.get-digest.outputs.digest }}
+
+jobs:
+  get-digest:
+    name: Get Golden Image Digest
+    runs-on: [arc-build]
+    outputs:
+      golden-image: ${{ steps.extract.outputs.golden-image }}
+      digest: ${{ steps.fetch-digest.outputs.digest }}
+    steps:
+      # Checkout the repository to access the Dockerfile
+      - name: Checkout Repo
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Extract the base image from Dockerfile (first FROM instruction)
+      - name: Extract Golden Image from Dockerfile
+        id: extract
+        run: |
+          DOCKERFILE_PATH="${{ inputs.dockerfile-path }}"
+          STRICT="${{ inputs.strict }}"
+          
+          # Extract the first FROM line from Dockerfile
+          FROM_LINE=$(grep -E '^FROM ' "$DOCKERFILE_PATH" | head -1)
+          
+          if [ -z "$FROM_LINE" ]; then
+            if [ "$STRICT" = "true" ]; then
+              echo "❌ No FROM instruction found in Dockerfile"
+              exit 1
+            else
+              echo "No FROM instruction found in Dockerfile"
+              exit 0
+            fi
+          fi
+          
+          # Extract the image reference (second field in FROM line)
+          IMAGE=$(echo "$FROM_LINE" | awk '{print $2}')
+          
+          echo "Found base image: $IMAGE"
+          echo "golden-image=$IMAGE" >> $GITHUB_OUTPUT
+
+      # Fetch the latest digest from Docker Hub for the golden image using docker buildx
+      - name: Fetch Golden Image Digest
+        id: fetch-digest
+        if: steps.extract.outputs.golden-image != ''
+        run: |
+          GOLDEN_IMAGE="${{ steps.extract.outputs.golden-image }}"
+          
+          echo "Fetching latest digest for $GOLDEN_IMAGE..."
+          
+          # Get the manifest list digest from Docker Hub
+          # This digest uniquely identifies the image content across all platforms
+          MANIFEST_OUTPUT=$(docker buildx imagetools inspect "$GOLDEN_IMAGE" --format '{{json .Manifest}}' 2>&1)
+          INSPECT_EXIT_CODE=$?
+          
+          echo "Docker buildx imagetools inspect output:"
+          echo "$MANIFEST_OUTPUT"
+          
+          if [ $INSPECT_EXIT_CODE -ne 0 ]; then
+            echo "❌ Failed to inspect image (exit code: $INSPECT_EXIT_CODE)"
+            if [ "${{ inputs.strict }}" = "true" ]; then
+              exit 1
+            else
+              exit 0
+            fi
+          fi
+          
+          # Extract the digest from the manifest JSON
+          LATEST_DIGEST=$(echo "$MANIFEST_OUTPUT" | jq -r '.digest')
+          
+          if [ -z "$LATEST_DIGEST" ] || [ "$LATEST_DIGEST" = "null" ]; then
+            echo "❌ Failed to extract digest from manifest"
+            echo "This could indicate:"
+            echo "  - Network connectivity issues"
+            echo "  - Docker Hub rate limiting"
+            echo "  - Invalid image reference"
+            echo "  - Unexpected manifest format"
+            if [ "${{ inputs.strict }}" = "true" ]; then
+              exit 1
+            else
+              exit 0
+            fi
+          fi
+          
+          echo "ℹ️ Latest digest: $LATEST_DIGEST"
+          echo "digest=$LATEST_DIGEST" >> $GITHUB_OUTPUT

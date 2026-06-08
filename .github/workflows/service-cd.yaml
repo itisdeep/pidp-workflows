@@ -1,0 +1,214 @@
+name: PIDP CD Workflow
+# This workflow handles the deployment of PIDP services to EKS clusters
+# It validates the service configuration, provisions infrastructure, and deploys via ArgoCD
+
+on:
+  workflow_call:
+    inputs:
+      yaml-path:
+        type: string
+        description: 'Path to the PIDP configuration file'
+        default: "./pidp.yaml"
+      ci-workflow-name:
+        type: string
+        description: 'Exact name of the CI workflow to check. If not set, finds first active workflow containing "CI".'
+        default: ''
+
+jobs:
+  check-ci:
+    name: Verify CI Success
+    uses: ./.github/workflows/check-ci.yaml
+    with:
+      ci-workflow-name: ${{ inputs.ci-workflow-name }}
+    secrets: inherit
+
+  # Validates the service configuration and bootstraps it
+  validate:
+    name: Validate and Bootstrap Service
+    needs: check-ci
+    runs-on: ['arc-build']
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      
+      # Validates the PIDP configuration yaml file against the schema 
+      # Schema: https://github.com/PEXA-AU/pidp-validate-action/tree/main/schemas
+      - name: Validate and Bootstrap Service
+        id: validate
+        uses: PEXA-AU/pidp-validate-action@v5
+        with:
+          config-file-path: ${{ inputs.yaml-path }}
+      
+      # Ensures the specified cluster and environment exist in the configuration
+      - name: Set Clusters and Extract Config Values
+        id: set-clusters
+        env:
+          CONFIG: ${{ steps.validate.outputs.config }}
+        run: |
+          # separate nonprod and prod clusters with explicit regex
+          NONPROD_CLUSTERS=$(echo '${{ steps.validate.outputs.clusters }}' | jq -c '[.[] | select(endswith("-nonprod"))]')
+          echo "nonprod-clusters=$NONPROD_CLUSTERS" >> $GITHUB_OUTPUT
+          echo "prod-clusters=$(echo '${{ steps.validate.outputs.clusters }}' | jq -c '[.[] | select(endswith("-prod") and (endswith("-nonprod") | not))]')" >> $GITHUB_OUTPUT
+          # Temporary list to skip dev deploys till data/environment mapping for DEV is decided
+          echo "dev-clusters=$(echo "$NONPROD_CLUSTERS" | jq -c --argjson config "$CONFIG" '[.[] | select($config.environments[.].skipDevDeploy != true)]')" >> $GITHUB_OUTPUT
+
+          
+    outputs:
+      config: ${{ steps.validate.outputs.config }}
+      clusters: ${{ steps.validate.outputs.clusters }}
+      service-name: ${{ steps.validate.outputs.service-name }}
+      repository-name: ${{ steps.validate.outputs.repository-name }}
+      product: ${{ steps.validate.outputs.product }}
+      version: ${{ steps.validate.outputs.version }}
+      branch: ${{ github.ref_name }}
+      nonprod-clusters: ${{ steps.set-clusters.outputs.nonprod-clusters }}
+      prod-clusters: ${{ steps.set-clusters.outputs.prod-clusters }}
+      dev-clusters: ${{ steps.set-clusters.outputs.dev-clusters }}
+      market: ${{ fromJSON(steps.validate.outputs.config).market }}
+      asset_type: ${{ fromJSON(steps.validate.outputs.config).assetType }}
+
+  # Check if deployment should proceed based on configuration
+  check-trigger:
+    name: Check Deployment Configuration
+    needs: validate
+    runs-on: ['arc-build']
+    outputs:
+      should-deploy: ${{ steps.check.outputs.should-deploy }}
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      
+      - name: Install yq from GitHub
+        shell: bash
+        run: |
+          mkdir -p $GITHUB_WORKSPACE/bin
+          curl -Lo $GITHUB_WORKSPACE/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+          chmod +x $GITHUB_WORKSPACE/bin/yq
+          echo "$GITHUB_WORKSPACE/bin" >> $GITHUB_PATH
+      
+      - name: Check if deployment is enabled
+        id: check
+        run: |
+          # Always deploy if manually triggered (workflow_dispatch)
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "✅ Manual trigger - deploying"
+            echo "should-deploy=true" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          
+          # Check if deploy.automatic is enabled in pidp.yaml
+          if [ -f "${{ inputs.yaml-path }}" ]; then
+            # Get the deploy.automatic value, default to true if not set
+            DEPLOY_AUTOMATIC=$(yq eval '.deploy.automatic' ${{ inputs.yaml-path }})
+            
+            # If empty or null, default to true
+            if [ -z "$DEPLOY_AUTOMATIC" ] || [ "$DEPLOY_AUTOMATIC" = "null" ]; then
+              echo "ℹ️ deploy.automatic not specified, using default: true"
+              DEPLOY_AUTOMATIC="true"
+            fi
+            
+            if [ "$DEPLOY_AUTOMATIC" = "true" ]; then
+              echo "✅ deploy.automatic is enabled - deploying"
+              echo "should-deploy=true" >> $GITHUB_OUTPUT
+            else
+              echo "ℹ️ deploy.automatic is disabled - skipping deployment"
+              echo "Set deploy.automatic: true in pidp.yaml to enable automatic deployments."
+              echo "should-deploy=false" >> $GITHUB_OUTPUT
+            fi
+          else
+            echo "⚠️ Warning: pidp.yaml not found at ${{ inputs.yaml-path }}"
+            echo "Proceeding with deployment anyway (default behavior)"
+            echo "should-deploy=true" >> $GITHUB_OUTPUT
+          fi
+
+  dev-deploy:
+    name: Deploy to ${{ matrix.cluster }} (Dev)
+    needs: [validate, check-trigger]
+    if: needs.check-trigger.outputs.should-deploy == 'true' && needs.validate.outputs.dev-clusters != '[]'
+    strategy:
+      matrix:
+        #TODO: Revert back to nonprod-clusters when data/environment mapping for DEV is decided
+        cluster: ${{ fromJSON(needs.validate.outputs.dev-clusters) }}
+    uses: ./.github/workflows/service-deploy.yaml
+    with:
+      cluster-name: ${{ matrix.cluster }}
+      environment: 'dev'
+      config: ${{ needs.validate.outputs.config }}
+      service-name: ${{ needs.validate.outputs.service-name }}
+      repository-name: ${{ needs.validate.outputs.repository-name }}
+      product: ${{ needs.validate.outputs.product }}
+      image-version: ${{ needs.validate.outputs.version }}
+      market: ${{ fromJSON(needs.validate.outputs.config).market }}
+      asset_type: ${{ fromJSON(needs.validate.outputs.config).assetType }}
+      yaml-path: ${{ inputs.yaml-path }}
+    secrets: inherit
+
+  int-deploy:
+    name: Deploy to ${{ matrix.cluster }} (Int)
+    needs: [validate, check-trigger, dev-deploy]
+    strategy:
+      matrix:
+        cluster: ${{ fromJSON(needs.validate.outputs.nonprod-clusters) }}
+    uses: ./.github/workflows/service-deploy.yaml
+    #TODO: Revert always() and "needs" conditions when data/environment mapping for DEV is decided
+    if: always() && needs.check-trigger.outputs.should-deploy == 'true' && needs.validate.result == 'success' && (needs.dev-deploy.result == 'success' || needs.dev-deploy.result == 'skipped') && (github.ref_type == 'tag' || github.ref_name == 'main' || startsWith(github.ref_name, 'hotfix/'))
+    with:
+      cluster-name: ${{ matrix.cluster }}
+      environment: 'int'
+      config: ${{ needs.validate.outputs.config }}
+      service-name: ${{ needs.validate.outputs.service-name }}
+      repository-name: ${{ needs.validate.outputs.repository-name }}
+      product: ${{ needs.validate.outputs.product }}
+      image-version: ${{ needs.validate.outputs.version }}
+      market: ${{ fromJSON(needs.validate.outputs.config).market }}
+      asset_type: ${{ fromJSON(needs.validate.outputs.config).assetType }}
+      yaml-path: ${{ inputs.yaml-path }}
+    secrets: inherit
+  
+  stg-deploy:
+    name: Deploy to ${{ matrix.cluster }} (Stg)
+    needs: [validate, check-trigger, int-deploy]
+    strategy:
+      matrix:
+        cluster: ${{ fromJSON(needs.validate.outputs.nonprod-clusters) }}
+    uses: ./.github/workflows/service-deploy.yaml
+    if: needs.check-trigger.outputs.should-deploy == 'true' && (github.ref_type == 'tag' || github.ref_name == 'main' || startsWith(github.ref_name, 'hotfix/'))
+    with:
+      cluster-name: ${{ matrix.cluster }}
+      environment: 'stg'
+      config: ${{ needs.validate.outputs.config }}
+      service-name: ${{ needs.validate.outputs.service-name }}
+      repository-name: ${{ needs.validate.outputs.repository-name }}
+      product: ${{ needs.validate.outputs.product }}
+      image-version: ${{ needs.validate.outputs.version }}
+      market: ${{ fromJSON(needs.validate.outputs.config).market }}
+      asset_type: ${{ fromJSON(needs.validate.outputs.config).assetType }}
+      yaml-path: ${{ inputs.yaml-path }}
+    secrets: inherit
+  
+  prod-deploy:
+    name: Deploy to ${{ matrix.cluster }} (Prd)
+    needs: [validate, check-trigger, stg-deploy]
+    if: needs.check-trigger.outputs.should-deploy == 'true' && needs.validate.outputs.prod-clusters != '[]' && (github.ref_type == 'tag' || github.ref_name == 'main' || startsWith(github.ref_name, 'hotfix/'))
+    strategy:
+      matrix:
+        cluster: ${{ fromJSON(needs.validate.outputs.prod-clusters) }}
+    uses: ./.github/workflows/service-deploy.yaml
+    with:
+      cluster-name: ${{ matrix.cluster }}
+      environment: 'prd'
+      runs_on: '["deploy", "prod"]'
+      config: ${{ needs.validate.outputs.config }}
+      service-name: ${{ needs.validate.outputs.service-name }}
+      repository-name: ${{ needs.validate.outputs.repository-name }}
+      product: ${{ needs.validate.outputs.product }}
+      image-version: ${{ needs.validate.outputs.version }}
+      market: ${{ fromJSON(needs.validate.outputs.config).market }}
+      asset_type: ${{ fromJSON(needs.validate.outputs.config).assetType }}
+      yaml-path: ${{ inputs.yaml-path }}
+    secrets: inherit

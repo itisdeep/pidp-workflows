@@ -1,0 +1,6 @@
+self-hosted-runner:
+  labels:
+    - build
+    - deploy
+    - non-prod
+    - prod

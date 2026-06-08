@@ -1,0 +1,26 @@
+---
+
+  name: PIDP Release Workflow
+  on:
+    push:
+      branches:
+        - main
+  
+  jobs:
+    Release:
+      runs-on: ['arc-build']
+      steps:
+        # Check out the repository code
+        - name: Checkout Repository
+          uses: actions/checkout@v6
+
+        # Generate semantic version number and create release
+        - name: Generate New Version
+          id: generate-version
+          uses: PEXA-AU/github-action-auto-semver@2
+          with:
+            base-version-file: ./version.txt
+            create-release: true
+            tag-prefix: 'v'
+            tag-major: true
+            tag-minor: true

@@ -1,0 +1,16 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependabot"
+      - "dependencies"
+    open-pull-requests-limit: 5
+    groups:
+      actions-dependencies:
+        dependency-type: "production"
+        update-types:
+          - "major"
+          - "minor"

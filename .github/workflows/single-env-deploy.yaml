@@ -1,0 +1,91 @@
+name: PIDP Single Environment Deploy
+# Reusable workflow for deploying to non-golden-path (adhoc) environments
+# Examples: prf, uat, perf - environments defined in pidp.yaml but not part of standard CD
+# Works for all types: service, exchange, lambda
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        description: "Target adhoc environment (e.g., prf)"
+        required: true
+      yaml-path:
+        type: string
+        description: "Path to the PIDP configuration file"
+        default: "./pidp.yaml"
+
+jobs:
+  validate:
+    name: Validate Configuration
+    runs-on: ['arc-build']
+    outputs:
+      config: ${{ steps.validate.outputs.config }}
+      service-name: ${{ steps.validate.outputs.service-name }}
+      repository-name: ${{ steps.validate.outputs.repository-name }}
+      product: ${{ steps.validate.outputs.product }}
+      version: ${{ steps.validate.outputs.version }}
+      cluster: ${{ steps.set-cluster.outputs.cluster }}
+      market: ${{ fromJSON(steps.validate.outputs.config).market }}
+      asset_type: ${{ fromJSON(steps.validate.outputs.config).asset_type }}
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Block Golden Path Environments
+        run: |
+          if [[ "${{ inputs.environment }}" =~ ^(dev|int|stg|prd)$ ]]; then
+            echo "❌ Error: Golden path environments (dev, int, stg, prd) must use the standard CD workflow."
+            echo "This workflow is only for non-golden-path environments like 'prf'"
+            exit 1
+          fi
+
+      - name: Validate Configuration
+        id: validate
+        uses: PEXA-AU/pidp-validate-action@v5
+        with:
+          config-file-path: ${{ inputs.yaml-path }}
+
+      - name: Set Target Cluster
+        id: set-cluster
+        env:
+          CONFIG: ${{ steps.validate.outputs.config }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          # Adhoc environments use nonprod clusters
+          # Find a nonprod cluster that has the target environment defined
+          CLUSTER=$(echo "$CONFIG" | jq -r --arg env "$ENVIRONMENT" '
+            .environments | to_entries[] | 
+            select((.key | contains("nonprod")) or (.key | contains("sandbox"))) | 
+            select(.value | has($env)) | 
+            .key' | head -1)
+          
+          if [ -z "$CLUSTER" ] || [ "$CLUSTER" == "null" ]; then
+            echo "❌ Error: Environment '$ENVIRONMENT' not found in any nonprod cluster in pidp.yaml"
+            echo ""
+            echo "Available environments per cluster:"
+            echo "$CONFIG" | jq -r '.environments | to_entries[] | "\(.key): \(.value | keys | join(", "))"'
+            exit 1
+          fi
+          
+          echo "cluster=$CLUSTER" >> $GITHUB_OUTPUT
+          echo "📍 Target cluster: $CLUSTER"
+          echo "🎯 Target environment: $ENVIRONMENT"
+
+  deploy:
+    name: Deploy to ${{ needs.validate.outputs.cluster }} (${{ inputs.environment }})
+    needs: validate
+    uses: ./.github/workflows/service-deploy.yaml
+    with:
+      cluster-name: ${{ needs.validate.outputs.cluster }}
+      environment: ${{ inputs.environment }}
+      config: ${{ needs.validate.outputs.config }}
+      service-name: ${{ needs.validate.outputs.service-name }}
+      repository-name: ${{ needs.validate.outputs.repository-name }}
+      product: ${{ needs.validate.outputs.product }}
+      image-version: ${{ needs.validate.outputs.version }}
+      market: ${{ needs.validate.outputs.market }}
+      asset_type: ${{ needs.validate.outputs.asset_type }}
+    secrets: inherit

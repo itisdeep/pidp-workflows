@@ -1,0 +1,314 @@
+name: PIDP Deploy Workflow
+# This workflow handles the deployment of PIDP services to EKS clusters
+# It validates the service configuration, provisions infrastructure, and deploys via ArgoCD
+
+on:
+  workflow_call:
+    inputs:
+      cluster-name:
+        type: string
+        description: "The name of the EKS cluster"
+        required: true
+      environment:
+        type: string
+        description: "Environment of the application"
+        required: true
+      config:
+        type: string
+        description: "Service configuration object from validate step"
+        required: true
+      service-name:
+        type: string
+        description: "Name of the service (from pidp.yaml)"
+        required: true
+      repository-name:
+        type: string
+        description: "Repository name (single source of truth for infrastructure identity)"
+        required: true
+      product:
+        type: string
+        description: "Name of the product"
+        required: true
+      image-version:
+        type: string
+        description: "Version of the service image to deploy"
+        required: true
+      asset_type:
+        type: string
+        description: "Asset type for database allocation"
+        required: false
+      market:
+        type: string
+        description: "Market for database allocation"
+        required: false
+      runs_on:
+        type: string
+        description: "Runner environment to use for deployment"
+        default: "['deploy', 'non-prod']"
+      yaml-path:
+        type: string
+        description: "Path to the PIDP configuration file"
+        default: "./pidp.yaml"
+
+jobs:
+  # Validates the service configuration and bootstraps it
+  check-env:
+    name: Validate Target Environment
+    runs-on: ["${{ inputs.cluster-name }}"]
+    steps:
+      # Ensures the specified cluster and environment exist in the configuration
+      - name: Fail if cluster or environment is not found
+        id: check-env
+        if: (fromJSON(inputs.config).environments[inputs.cluster-name] == null) || (fromJSON(inputs.config).environments[inputs.cluster-name][inputs.environment] == null)
+        run: |
+          echo "Environment: ${{ inputs.environment }} is missing from ${{ inputs.cluster-name }}'s config or the cluster is not found in the config." 
+          exit 1
+      - name: Fail if snapshot is trying to deploy to prod
+        if: inputs.environment == 'prd' && github.ref_type != 'tag' && github.ref_name != 'main' && !startsWith(github.ref_name, 'hotfix/')
+        run: |
+          echo "Deployments to prd are only allowed from main, hotfix/* branches, or tagged releases."
+          exit 1
+
+  # Onboards IDP client before infrastructure provisioning
+  onboard-idp-client:
+    name: Onboard IDP Client
+    runs-on: ["${{ inputs.cluster-name }}"]
+    needs: check-env
+    if: ${{ fromJson(inputs.config).capabilities.kafka != null }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Onboard IDP Client
+        uses: PEXA-AU/pidp-idp-clients/.github/actions/onboard-idp-client@v1
+        with:
+          environment: ${{ inputs.environment }}
+          app_id: ${{ secrets.GAP_WORKFLOW_DISPATCH_APPID }}
+          private_key: ${{ secrets.GAP_WORKFLOW_DISPATCH_PRIVATEKEY }}
+
+  # Provisions Service-managed (BYO) AWS infrastructure
+  byo-infra-deploy:
+    name: Provision Service-Managed Infrastructure
+    runs-on: ["${{ inputs.cluster-name }}"]
+    needs: check-env
+    environment: ${{ inputs.environment }}
+    # Only run if service-managed infrastructure is enabled
+    if: ${{ fromJson(inputs.config).capabilities.serviceManagedInfra == true }}
+    steps:
+      # Configure AWS credentials for service-managed infrastructure deployment
+      - name: Configure AWS Credentials for Service-Managed Infrastructure
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ fromJson(vars.PIDP_ACCOUNT_ID)[inputs.cluster-name] }}:role/pidp-${{ inputs.service-name }}-byo-infra-role
+          role-session-name: service-managed-infra-${{ inputs.service-name }}
+          aws-region: ap-southeast-2
+
+      # Deploy service-managed infrastructure using team's OpenTofu code
+      - name: Deploy Service-Managed Infrastructure
+        uses: PEXA-AU/pidp-byo-infra-deploy-action@v1
+        with:
+          account-name: ${{ inputs.cluster-name }}
+          service-name: ${{ inputs.service-name }}
+          environment: ${{ inputs.environment }}
+          account-id-map: ${{ vars.PIDP_ACCOUNT_ID }}
+
+  # Provisions AWS infrastructure specific to the service
+  infra-deploy:
+    name: Provision Infrastructure
+    runs-on: ["${{ inputs.cluster-name }}"]
+    needs: [check-env]
+    environment: ${{ inputs.environment }}
+    steps:
+      # Configure AWS credentials for the target account
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ fromJson(vars.PIDP_ACCOUNT_ID)[inputs.cluster-name] }}:role/pidp-infra-deploy-role
+          aws-region: ap-southeast-2
+
+      # Deploy infrastructure resources required by the service using Terraform (capabilities in pidp.yaml)
+      - name: Deploy Service Infrastructure
+        uses: PEXA-AU/pidp-infra-deploy-action@v2
+        with:
+          account-name: ${{ inputs.cluster-name }}
+          environment: ${{ inputs.environment }}
+          account-id-map: ${{ vars.PIDP_ACCOUNT_ID }}
+          image-version: ${{ inputs.image-version }}
+          service-file: ${{ inputs.yaml-path }}
+
+  # Updates Kafka topic registry
+  update-topic-registry:
+    name: Update Kafka Topic Registry
+    needs: [check-env, onboard-idp-client]
+    runs-on: ["${{ inputs.cluster-name }}"]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Update Topic Registry
+        uses: PEXA-AU/pidp-kafka/.github/actions/update-topic-register@main
+        with:
+          environment: ${{ inputs.environment }}
+          app-id: ${{ secrets.GAP_WORKFLOW_DISPATCH_APPID }}
+          private-key: ${{ secrets.GAP_WORKFLOW_DISPATCH_PRIVATEKEY }}
+
+  # Allocates database resources via repository dispatch
+  database-allocate:
+    name: Allocate Database Resources
+    needs: [check-env]
+    runs-on: ["${{ inputs.cluster-name }}"]
+    if: ${{ fromJson(inputs.config).capabilities.database.enabled == true }}
+    steps:
+      - name: Checkout Service Repository
+        uses: actions/checkout@v6
+      
+      - name: Extract Database Extensions
+        id: extract-extensions
+        run: |
+          # Install yq if not available
+          if ! command -v yq &> /dev/null; then
+            echo "📦 Installing yq..."
+            curl -sL https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -o /tmp/yq
+            chmod +x /tmp/yq
+            export PATH="/tmp:$PATH"
+          fi
+          
+          # Extract extensions from pidp.yaml
+          EXTENSIONS=$(yq eval '.capabilities.database.extensions // []' pidp.yaml -o json)
+          echo "extensions=$EXTENSIONS" >> $GITHUB_OUTPUT
+          echo "Extracted extensions: $EXTENSIONS"
+      
+      - name: Dispatch to Database Allocation
+        uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          app-id: ${{ secrets.GAP_WORKFLOW_DISPATCH_APPID }}
+          private-key: ${{ secrets.GAP_WORKFLOW_DISPATCH_PRIVATEKEY }}
+          owner: PEXA-AU
+          repositories: pidp-database
+
+      - name: Trigger Database Allocation
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const repoName = '${{ inputs.repository-name }}';
+            const commitSha = '${{ github.sha }}';
+
+            await github.rest.repos.createDispatchEvent({
+              owner: 'PEXA-AU',
+              repo: 'pidp-database',
+              event_type: 'allocate-service',
+              client_payload: {
+                repository_name: repoName,
+                commit_sha: commitSha,
+                environment: '${{ inputs.environment }}',
+                market: '${{ inputs.market }}',
+                asset_type: '${{ inputs.asset_type }}',
+                product: '${{ inputs.product }}',
+                extensions: ${{ steps.extract-extensions.outputs.extensions }}
+              }
+            });
+
+  # Deploys the application to Kubernetes using ArgoCD
+  argo-deploy:
+    name: ArgoCD Deploy
+    needs: [check-env, byo-infra-deploy, infra-deploy, database-allocate, update-topic-registry]
+    runs-on: ["${{ inputs.cluster-name }}"]
+    concurrency: argo-deploy-${{ inputs.cluster-name }}-${{ inputs.environment }}
+    environment: ${{ inputs.environment }}
+    if: always() && (needs.check-env.result == 'success') && (needs.infra-deploy.result == 'success') && (needs.byo-infra-deploy.result == 'success' || needs.byo-infra-deploy.result == 'skipped') && (needs.database-allocate.result == 'success' || needs.database-allocate.result == 'skipped') && (needs.update-topic-registry.result == 'success' || needs.update-topic-registry.result == 'skipped') && (fromJson(inputs.config).type == 'service'  || fromJson(inputs.config).type == 'exchange')
+    steps:
+      - name: Install yq from GitHub
+        shell: bash
+        run: |
+          mkdir -p $GITHUB_WORKSPACE/bin
+          curl -Lo $GITHUB_WORKSPACE/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+          chmod +x $GITHUB_WORKSPACE/bin/yq
+          echo "$GITHUB_WORKSPACE/bin" >> $GITHUB_PATH
+      # Deploy the application using ArgoCD
+      - name: Deploy Application
+        uses: PEXA-AU/pidp-argo-deploy-action@v1
+        with:
+          config-type: ${{ fromJson(inputs.config).type }}
+          cluster-name: ${{ inputs.cluster-name }}
+          namespace: ${{ inputs.product }}
+          service-name: ${{ inputs.service-name }}
+          git-sha: ${{ github.sha }}
+          environment: ${{ inputs.environment }}
+          github-app-private-key: ${{ secrets.ARGO_UPDATER_APP_PRIVATE_KEY }}
+
+  # Build gateway specs matrix
+  gateway-matrix:
+    name: Gateway Matrix
+    needs: [argo-deploy]
+    runs-on: ["${{ inputs.cluster-name }}"]
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    if: always() && needs.argo-deploy.result == 'success' && fromJson(inputs.config).capabilities.gateway.enabled == true
+    steps:
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ fromJson(vars.PIDP_ACCOUNT_ID)[inputs.cluster-name] }}:role/pidp-infra-deploy-role
+          aws-region: ap-southeast-2
+      - name: Build Gateway Matrix
+        id: set-matrix
+        uses: PEXA-AU/pidp-gateway-deploy-action@v3
+        with:
+          environment: ${{ inputs.environment }}
+          cluster-name: ${{ inputs.cluster-name }}
+          config: ${{ inputs.config }}
+          aws-account-id: ${{ fromJson(vars.PIDP_ACCOUNT_ID)[inputs.cluster-name] }}
+          aws-region: ap-southeast-2
+
+  # Deploy each spec
+  gateway-deploy:
+    name: Gateway Deploy
+    needs: [gateway-matrix]
+    runs-on: ["${{ inputs.cluster-name }}"]
+    environment: ${{ inputs.environment }}
+    strategy:
+      fail-fast: false
+      matrix:
+        spec: ${{ fromJson(needs.gateway-matrix.outputs.matrix || '[]') }}
+    env:
+      APIM_OPERATOR_KEY: ${{ inputs.environment == 'prd' && secrets.APIM_OPERATOR_KEY_PROD || secrets.APIM_OPERATOR_KEY_NONPROD }}
+    if: always() && needs.gateway-matrix.result == 'success'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ fromJson(vars.PIDP_ACCOUNT_ID)[inputs.cluster-name] }}:role/pidp-infra-deploy-role
+          aws-region: ap-southeast-2
+      - name: Debug
+        run: |
+          echo "Deploying spec: ${{ matrix.spec.type }} / ${{ matrix.spec.class }} / ${{ matrix.spec.index }}"
+      - name: Deploy Spec
+        uses: PEXA-AU/pidp-gateway-deploy-action@v3
+        with:
+          environment: ${{ inputs.environment }}
+          cluster-name: ${{ inputs.cluster-name }}
+          config: ${{ inputs.config }}
+          spec-type: ${{ matrix.spec.type }}
+          spec-class: ${{ matrix.spec.class }}
+          spec-index: ${{ matrix.spec.index }}
+          aws-account-id: ${{ fromJson(vars.PIDP_ACCOUNT_ID)[inputs.cluster-name] }}
+          aws-region: ap-southeast-2
+
+  # Deploys static frontend content to S3
+  frontend-deploy:
+    name: Deploy Frontend Content
+    needs: [check-env, infra-deploy, argo-deploy]
+    runs-on: ["${{ inputs.cluster-name }}"]
+    environment: ${{ inputs.environment }}
+    if: always() && needs.check-env.result == 'success' && needs.infra-deploy.result == 'success' && (needs.argo-deploy.result == 'success' || needs.argo-deploy.result == 'skipped') && fromJson(inputs.config).capabilities.frontend.enabled == true
+    steps:
+      - name: Deploy Frontend
+        uses: PEXA-AU/pidp-frontend-deploy-action@v1
+        with:
+          cluster-name: ${{ inputs.cluster-name }}
+          environment: ${{ inputs.environment }}
+          service-name: ${{ inputs.service-name }}
+          product: ${{ inputs.product }}
+          account-id-map: ${{ vars.PIDP_ACCOUNT_ID }}
+          frontend-type: ${{ fromJson(inputs.config).capabilities.frontend.app }}

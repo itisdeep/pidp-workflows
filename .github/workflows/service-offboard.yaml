@@ -1,0 +1,194 @@
+name: PIDP Service Offboard
+# Reusable workflow for offboarding services from ArgoCD
+# Supports all environments: golden-path (dev, int, stg, prd) and non-golden-path (e.g., prf)
+# Safety controls: GitHub Environment protection for stg/prd, branch restriction for prd
+# Environment classification driven by PIDP_ENVIRONMENT_MAP org variable
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        description: "Target environment to offboard (e.g., dev, int, stg, prd, prf)"
+        required: true
+      yaml-path:
+        type: string
+        description: "Path to the PIDP configuration file"
+        default: "./pidp.yaml"
+
+jobs:
+  validate:
+    name: Validate Configuration
+    runs-on: ['arc-build']
+    outputs:
+      config: ${{ steps.validate.outputs.config }}
+      service-name: ${{ steps.validate.outputs.service-name }}
+      product: ${{ steps.validate.outputs.product }}
+      cluster: ${{ steps.set-cluster.outputs.cluster }}
+      environment-type: ${{ steps.set-cluster.outputs.environment-type }}
+      is-in-map: ${{ steps.set-cluster.outputs.is-in-map }}
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Validate Configuration
+        id: validate
+        uses: PEXA-AU/pidp-validate-action@v5
+        with:
+          config-file-path: ${{ inputs.yaml-path }}
+
+      - name: Classify Environment and Set Target Cluster
+        id: set-cluster
+        env:
+          CONFIG: ${{ steps.validate.outputs.config }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          PIDP_ENVIRONMENT_MAP: ${{ vars.PIDP_ENVIRONMENT_MAP }}
+        run: |
+          # Parse PIDP_ENVIRONMENT_MAP to determine environment type
+          # Map: {"sandbox":["sbx"],"nonprod":["dev","int","stg"],"prod":["prd"]}
+          if [ -z "$PIDP_ENVIRONMENT_MAP" ]; then
+            echo "❌ Error: PIDP_ENVIRONMENT_MAP org variable is not set"
+            exit 1
+          fi
+
+          ENV_TYPE=$(echo "$PIDP_ENVIRONMENT_MAP" | jq -r --arg env "$ENVIRONMENT" '
+            to_entries[] |
+            select(.value | index($env)) |
+            .key' 2>/dev/null | head -1)
+
+          if [ -z "$ENV_TYPE" ] || [ "$ENV_TYPE" == "null" ]; then
+            ENV_TYPE="unknown"
+          fi
+
+          IS_IN_MAP=false
+          if [ "$ENV_TYPE" != "unknown" ]; then
+            IS_IN_MAP=true
+          fi
+
+          echo "environment-type=$ENV_TYPE" >> $GITHUB_OUTPUT
+          echo "is-in-map=$IS_IN_MAP" >> $GITHUB_OUTPUT
+
+          # Resolve cluster — environment is unique across clusters in pidp.yaml
+          CLUSTER=$(echo "$CONFIG" | jq -r --arg env "$ENVIRONMENT" '
+            .environments | to_entries[] |
+            select(.value | has($env)) |
+            .key' | head -1)
+
+          if [ -z "$CLUSTER" ] || [ "$CLUSTER" == "null" ]; then
+            echo "❌ Error: Environment '$ENVIRONMENT' not found in any suitable cluster in pidp.yaml"
+            echo ""
+            echo "Available environments per cluster:"
+            echo "$CONFIG" | jq -r '.environments | to_entries[] | "\(.key): \(.value | keys | join(", "))"'
+            exit 1
+          fi
+
+          echo "cluster=$CLUSTER" >> $GITHUB_OUTPUT
+          echo "📍 Target cluster: $CLUSTER"
+          echo "🏷️ Environment type: $ENV_TYPE"
+          echo "🎯 Offboarding environment: $ENVIRONMENT"
+
+  # Environments in PIDP_ENVIRONMENT_MAP that don't require environment protection
+  offboard-nonprod:
+    name: Offboard from ${{ needs.validate.outputs.cluster }} (${{ inputs.environment }})
+    needs: validate
+    if: needs.validate.outputs['is-in-map'] == 'true' && inputs.environment != 'stg' && needs.validate.outputs['environment-type'] != 'prod'
+    runs-on: ["${{ needs.validate.outputs.cluster }}"]
+    concurrency: argo-deploy-${{ needs.validate.outputs.cluster }}-${{ inputs.environment }}
+    steps:
+      - name: Install yq from GitHub
+        run: |
+          mkdir -p $GITHUB_WORKSPACE/bin
+          curl -Lo $GITHUB_WORKSPACE/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+          chmod +x $GITHUB_WORKSPACE/bin/yq
+          echo "$GITHUB_WORKSPACE/bin" >> $GITHUB_PATH
+      - name: Offboard Application
+        uses: PEXA-AU/pidp-argo-deploy-action@v1
+        with:
+          action: offboard
+          cluster-name: ${{ needs.validate.outputs.cluster }}
+          namespace: ${{ needs.validate.outputs.product }}
+          service-name: ${{ needs.validate.outputs.service-name }}
+          environment: ${{ inputs.environment }}
+          github-app-private-key: ${{ secrets.ARGO_UPDATER_APP_PRIVATE_KEY }}
+
+  # Golden path: stg — with GitHub Environment protection
+  offboard-stg:
+    name: Offboard from ${{ needs.validate.outputs.cluster }} (stg)
+    needs: validate
+    if: needs.validate.outputs['is-in-map'] == 'true' && inputs.environment == 'stg'
+    runs-on: ["${{ needs.validate.outputs.cluster }}"]
+    environment: stg
+    concurrency: argo-deploy-${{ needs.validate.outputs.cluster }}-stg
+    steps:
+      - name: Install yq from GitHub
+        run: |
+          mkdir -p $GITHUB_WORKSPACE/bin
+          curl -Lo $GITHUB_WORKSPACE/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+          chmod +x $GITHUB_WORKSPACE/bin/yq
+          echo "$GITHUB_WORKSPACE/bin" >> $GITHUB_PATH
+      - name: Offboard Application
+        uses: PEXA-AU/pidp-argo-deploy-action@v1
+        with:
+          action: offboard
+          cluster-name: ${{ needs.validate.outputs.cluster }}
+          namespace: ${{ needs.validate.outputs.product }}
+          service-name: ${{ needs.validate.outputs.service-name }}
+          environment: stg
+          github-app-private-key: ${{ secrets.ARGO_UPDATER_APP_PRIVATE_KEY }}
+
+  # Golden path: prd — with GitHub Environment protection + branch restriction
+  offboard-prd:
+    name: Offboard from ${{ needs.validate.outputs.cluster }} (prd)
+    needs: validate
+    if: needs.validate.outputs['is-in-map'] == 'true' && needs.validate.outputs['environment-type'] == 'prod'
+    runs-on: ["${{ needs.validate.outputs.cluster }}"]
+    environment: prd
+    concurrency: argo-deploy-${{ needs.validate.outputs.cluster }}-prd
+    steps:
+      - name: Validate Branch for Prod
+        run: |
+          if [[ "${{ github.ref_name }}" != "main" && ! "${{ github.ref_name }}" =~ ^hotfix/ && "${{ github.ref_type }}" != "tag" ]]; then
+            echo "❌ Prod offboarding only allowed from main, hotfix/*, or tagged releases"
+            exit 1
+          fi
+      - name: Install yq from GitHub
+        run: |
+          mkdir -p $GITHUB_WORKSPACE/bin
+          curl -Lo $GITHUB_WORKSPACE/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+          chmod +x $GITHUB_WORKSPACE/bin/yq
+          echo "$GITHUB_WORKSPACE/bin" >> $GITHUB_PATH
+      - name: Offboard Application
+        uses: PEXA-AU/pidp-argo-deploy-action@v1
+        with:
+          action: offboard
+          cluster-name: ${{ needs.validate.outputs.cluster }}
+          namespace: ${{ needs.validate.outputs.product }}
+          service-name: ${{ needs.validate.outputs.service-name }}
+          environment: prd
+          github-app-private-key: ${{ secrets.ARGO_UPDATER_APP_PRIVATE_KEY }}
+
+  # Non-golden-path: environments not in PIDP_ENVIRONMENT_MAP (e.g., prf)
+  offboard:
+    name: Offboard from ${{ needs.validate.outputs.cluster }} (${{ inputs.environment }})
+    needs: validate
+    if: needs.validate.outputs['is-in-map'] == 'false'
+    runs-on: ["${{ needs.validate.outputs.cluster }}"]
+    concurrency: argo-deploy
+    steps:
+      - name: Install yq from GitHub
+        run: |
+          mkdir -p $GITHUB_WORKSPACE/bin
+          curl -Lo $GITHUB_WORKSPACE/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+          chmod +x $GITHUB_WORKSPACE/bin/yq
+          echo "$GITHUB_WORKSPACE/bin" >> $GITHUB_PATH
+      - name: Offboard Application
+        uses: PEXA-AU/pidp-argo-deploy-action@v1
+        with:
+          action: offboard
+          cluster-name: ${{ needs.validate.outputs.cluster }}
+          namespace: ${{ needs.validate.outputs.product }}
+          service-name: ${{ needs.validate.outputs.service-name }}
+          environment: ${{ inputs.environment }}
+          github-app-private-key: ${{ secrets.ARGO_UPDATER_APP_PRIVATE_KEY }}

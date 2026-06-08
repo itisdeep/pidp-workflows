@@ -1,0 +1,309 @@
+name: PIDP Build JVM Library Gradle Reusable Workflow
+
+on:
+  workflow_call:
+    inputs:
+      yaml-path:
+        type: string
+        description: "Path to the pidp.yaml file"
+        default: "./pidp.yaml"
+
+jobs:
+  bridgecrew-sca:
+    runs-on: [ arc-build ]
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Run SCA and upload to Prisma Cloud (parallel, non-blocking)
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          soft_fail: true
+          skip_check: CKV_DOCKER_2,CKV_DOCKER_3,CKV_OPENAPI_21
+          compact: true
+          prisma-api-url: ${{ vars.PRISMA_API_URL }}
+          api-key: "${{ secrets.PRISMA_ACCESS_KEY }}::${{ secrets.PRISMA_SECRET_KEY }}"
+
+  resolve-runner:
+    name: Resolve Build Runner
+    runs-on: [ arc-build ]
+    outputs:
+      runner-label: ${{ steps.validate.outputs.runner-label }}
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Validate and Resolve Runner
+        id: validate
+        uses: PEXA-AU/pidp-validate-action@v5
+        with:
+          config-file-path: ${{ inputs.yaml-path }}
+
+  build:
+    name: Build and Publish
+    needs: [resolve-runner]
+    runs-on: ['${{ needs.resolve-runner.outputs.runner-label }}']
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.head_ref || github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run Checkov locally (fail fast on IaC/Secrets)
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          skip_check: CKV_DOCKER_2,CKV_DOCKER_3,CKV_OPENAPI_21
+          compact: true
+          skip_results_upload: true
+
+      - name: Validate Gradle Wrapper
+        uses: gradle/actions/wrapper-validation@v6
+
+      - name: Validate Library
+        id: validate
+        uses: PEXA-AU/pidp-validate-action@v5
+        with:
+          config-file-path: ${{ inputs.yaml-path }}
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'corretto'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-disabled: true
+
+      - name: Generate New Version
+        id: generate-version
+        uses: PEXA-AU/github-action-auto-semver@2
+        with:
+          base-version-file: ./version.txt
+          create-release: false
+
+      - name: Run linting, tests and build library
+        env:
+          ARTIFACTORY_USERNAME: ${{ secrets.ARTIFACTORY_PIDP_USERNAME }}
+          ARTIFACTORY_TOKEN: ${{ secrets.ARTIFACTORY_PIDP_TOKEN }}
+          VERSION: ${{ steps.generate-version.outputs.version }}
+          GRADLE_OPTS: '-Xmx4g -XX:+UseParallelGC'
+        run: ./gradlew build -Pversion="$VERSION" --parallel --build-cache
+
+      - name: Generate and submit dependency graph
+        uses: gradle/actions/dependency-submission@v6
+        env:
+          ARTIFACTORY_USERNAME: ${{ secrets.ARTIFACTORY_PIDP_USERNAME }}
+          ARTIFACTORY_TOKEN: ${{ secrets.ARTIFACTORY_PIDP_TOKEN }}
+
+      - name: Run SonarQube scan
+        uses: sonarsource/sonarqube-scan-action@v8
+        env:
+          SONAR_SCANNER_OPTS: '-Xmx2024m -Xss4m'
+          SONAR_HOST_URL: ${{ vars.SONARQUBE_HOST }}
+          SONAR_TOKEN: ${{ secrets.SONARQUBE_TOKEN }}
+        with:
+          skipSignatureVerification: true
+          args: >
+            -Dsonar.sourceEncoding=UTF-8
+            -Dsonar.projectKey=${{ steps.validate.outputs.service-name }}
+            -Dsonar.projectVersion=${{ steps.generate-version.outputs.version }}
+            -Dsonar.java.coveragePlugin=jacoco
+            -Dsonar.java.binaries=build/classes/kotlin/main
+            -Dsonar.java.libraries=/home/github/.gradle/caches/modules-2/files-2.1/**/*.jar
+            -Dsonar.sources=src/main/kotlin
+            -Dsonar.tests=src/test/kotlin
+            -Dsonar.coverage.jacoco.xmlReportPaths=build/reports/jacoco/test/jacocoTestReport.xml
+            -Dsonar.junit.reportPaths=build/test-results/test/*.xml
+            -Dsonar.dependencyCheck.htmlReportPath=build/reports/dependency-checker/dependency-check-report.html
+            -Dsonar.dependencyCheck.jsonReportPath=build/reports/dependency-checker/dependency-check-report.json
+
+      - name: SonarQube quality gate check
+        uses: sonarsource/sonarqube-quality-gate-action@v1
+        env:
+          SONAR_HOST_URL: ${{ vars.SONARQUBE_HOST }}
+          SONAR_TOKEN: ${{ secrets.SONARQUBE_TOKEN }}
+
+      - name: Set branch name
+        id: branch-name
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          BRANCH_NAME="${HEAD_REF:-$REF_NAME}"
+          echo "branch=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Determine version for publishing
+        id: determine-version
+        env:
+          GIT_REF: ${{ github.ref }}
+          GENERATED_VERSION: ${{ steps.generate-version.outputs.version }}
+          BRANCH: ${{ steps.branch-name.outputs.branch }}
+        run: |
+          # Check if this is a main branch push (release) or other ref (snapshot)
+          if [ "$GIT_REF" = "refs/heads/main" ]; then
+            # Release: Use generated semantic version
+            echo "Publishing release version: $GENERATED_VERSION"
+            echo "version=$GENERATED_VERSION" >> "$GITHUB_OUTPUT"
+            echo "is-snapshot=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$GIT_REF" == "refs/heads/"* ]]; then
+            # Snapshot: Create branch-specific snapshot version for branches and PRs only
+            SANITIZED_BRANCH=$(echo "$BRANCH" | sed 's/[^a-zA-Z0-9._-]/-/g' | tr '[:upper:]' '[:lower:]')
+            PUBLISH_VERSION="${SANITIZED_BRANCH}-SNAPSHOT"
+            echo "Publishing snapshot version: $PUBLISH_VERSION"
+            echo "version=$PUBLISH_VERSION" >> "$GITHUB_OUTPUT"
+            echo "is-snapshot=true" >> "$GITHUB_OUTPUT"
+          else
+            # Skip publishing for tags and other ref types
+            echo "Skipping publication for ref: $GIT_REF"
+            echo "version=" >> "$GITHUB_OUTPUT"
+            echo "is-snapshot=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+      - name: Publish to Artifactory
+        id: publish
+        if: ${{ steps.determine-version.outputs.version != '' }}
+        env:
+          ARTIFACTORY_USERNAME: ${{ secrets.ARTIFACTORY_PIDP_USERNAME }}
+          ARTIFACTORY_TOKEN: ${{ secrets.ARTIFACTORY_PIDP_TOKEN }}
+          PUBLISH_VERSION: ${{ steps.determine-version.outputs.version }}
+        run: |
+          echo "Publishing version '$PUBLISH_VERSION' to Artifactory"
+          ./gradlew publish -Pversion="$PUBLISH_VERSION" --parallel --build-cache --stacktrace
+
+      - name: Add Publication Summary
+        if: ${{ success() && steps.determine-version.outputs.version != '' }}
+        env:
+          IS_SNAPSHOT: ${{ steps.determine-version.outputs.is-snapshot }}
+          BRANCH: ${{ steps.branch-name.outputs.branch }}
+        run: |
+          if [ "$IS_SNAPSHOT" = "true" ]; then
+            TITLE="## 📸 Snapshot Publication to Artifactory successful!"
+            BRANCH_INFO="- **Branch:** \`$BRANCH\`"
+            TIP_INFO="💡 **Tip:** This snapshot is automatically published for every PR and can be used immediately for testing."
+          else
+            TITLE="## 🎉 Publication to Artifactory successful!"
+            BRANCH_INFO=""
+            TIP_INFO=""
+          fi
+          
+          echo "$TITLE" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          
+          # Parse and display all published modules
+          MODULE_COUNT=0
+          IN_HEREDOC=false
+          MODULE_JSON=""
+          
+          while IFS= read -r line; do
+            if [[ "$line" == "published_module<<EOF" ]]; then
+              IN_HEREDOC=true
+              MODULE_JSON=""
+            elif [[ "$IN_HEREDOC" == true ]]; then
+              if [[ "$line" == "EOF" ]]; then
+                IN_HEREDOC=false
+                if [[ -n "$MODULE_JSON" ]]; then
+                  MODULE_COUNT=$((MODULE_COUNT + 1))
+                  
+                  # Extract fields from JSON using jq
+                  ARTIFACT_ID=$(echo "$MODULE_JSON" | jq -r '.artifactId // empty')
+                  GROUP_ID=$(echo "$MODULE_JSON" | jq -r '.groupId // empty')
+                  VERSION=$(echo "$MODULE_JSON" | jq -r '.version // empty')
+                  REPOSITORY=$(echo "$MODULE_JSON" | jq -r '.repository // empty')
+                  ARTIFACT_LOCATION=$(echo "$MODULE_JSON" | jq -r '.artifactLocation // empty')
+                  MAIN_JAR=$(echo "$MODULE_JSON" | jq -r '.mainJar // empty')
+                  SOURCES_JAR=$(echo "$MODULE_JSON" | jq -r '.sourcesJar // empty')
+                  JAVADOC_JAR=$(echo "$MODULE_JSON" | jq -r '.javadocJar // empty')
+                  POM_FILE=$(echo "$MODULE_JSON" | jq -r '.pomFile // empty')
+                  USAGE=$(echo "$MODULE_JSON" | jq -r '.usage // empty')
+                  
+                  {
+                    echo "### 📦 Module $MODULE_COUNT: \`$ARTIFACT_ID\`"
+                    echo ""
+                    echo "- **Group ID:** \`$GROUP_ID\`"
+                    echo "- **Artifact ID:** \`$ARTIFACT_ID\`"
+                    echo "- **Version:** \`$VERSION\`"
+                    [[ -n "$BRANCH_INFO" ]] && echo "$BRANCH_INFO"
+                    echo "- **Repository:** $REPOSITORY"
+                    echo ""
+                    echo "#### 🔗 Artifact Location:"
+                    echo "[$ARTIFACT_LOCATION]($ARTIFACT_LOCATION)"
+                    echo ""
+                    echo "#### 📋 Published Files:"
+                    echo "- **Main JAR:** [${ARTIFACT_ID}-${VERSION}.jar]($MAIN_JAR)"
+                    echo "- **Sources JAR:** [${ARTIFACT_ID}-${VERSION}-sources.jar]($SOURCES_JAR)"
+                    echo "- **Javadoc JAR:** [${ARTIFACT_ID}-${VERSION}-javadoc.jar]($JAVADOC_JAR)"
+                    echo "- **POM:** [${ARTIFACT_ID}-${VERSION}.pom]($POM_FILE)"
+                    echo ""
+                    echo "#### 📚 Usage:"
+                    echo "\`\`\`gradle"
+                    echo "$USAGE"
+                    echo "\`\`\`"
+                    echo ""
+                  } >> "$GITHUB_STEP_SUMMARY"
+                fi
+              else
+                MODULE_JSON="${MODULE_JSON}${line}"
+              fi
+            fi
+          done < "$GITHUB_OUTPUT"
+          
+          # Fallback to old single-output format if no modules found
+          if [ "$MODULE_COUNT" -eq 0 ]; then
+            # Check if old format outputs exist
+            GROUP_ID=$(grep "^groupId=" "$GITHUB_OUTPUT" | cut -d'=' -f2- | tail -1)
+            ARTIFACT_ID=$(grep "^artifactId=" "$GITHUB_OUTPUT" | cut -d'=' -f2- | tail -1)
+            VERSION=$(grep "^version=" "$GITHUB_OUTPUT" | cut -d'=' -f2- | tail -1)
+            REPOSITORY=$(grep "^repository=" "$GITHUB_OUTPUT" | cut -d'=' -f2- | tail -1)
+            ARTIFACT_LOCATION=$(grep "^artifactLocation=" "$GITHUB_OUTPUT" | cut -d'=' -f2- | tail -1)
+            MAIN_JAR=$(grep "^mainJar=" "$GITHUB_OUTPUT" | cut -d'=' -f2- | tail -1)
+            SOURCES_JAR=$(grep "^sourcesJar=" "$GITHUB_OUTPUT" | cut -d'=' -f2- | tail -1)
+            JAVADOC_JAR=$(grep "^javadocJar=" "$GITHUB_OUTPUT" | cut -d'=' -f2- | tail -1)
+            POM_FILE=$(grep "^pomFile=" "$GITHUB_OUTPUT" | cut -d'=' -f2- | tail -1)
+            USAGE=$(grep "^usage=" "$GITHUB_OUTPUT" | cut -d'=' -f2- | tail -1)
+            
+            if [[ -n "$ARTIFACT_ID" ]]; then
+              {
+                echo "### 📦 Artifact Details:"
+                echo ""
+                echo "- **Group ID:** \`$GROUP_ID\`"
+                echo "- **Artifact ID:** \`$ARTIFACT_ID\`"
+                echo "- **Version:** \`$VERSION\`"
+                [[ -n "$BRANCH_INFO" ]] && echo "$BRANCH_INFO"
+                echo "- **Repository:** $REPOSITORY"
+                echo ""
+                echo "### 🔗 Artifact Location:"
+                echo "[$ARTIFACT_LOCATION]($ARTIFACT_LOCATION)"
+                echo ""
+                echo "### 📋 Published Files:"
+                echo "- **Main JAR:** [${ARTIFACT_ID}-${VERSION}.jar]($MAIN_JAR)"
+                echo "- **Sources JAR:** [${ARTIFACT_ID}-${VERSION}-sources.jar]($SOURCES_JAR)"
+                echo "- **Javadoc JAR:** [${ARTIFACT_ID}-${VERSION}-javadoc.jar]($JAVADOC_JAR)"
+                echo "- **POM:** [${ARTIFACT_ID}-${VERSION}.pom]($POM_FILE)"
+                echo ""
+                echo "### 📚 Usage:"
+                echo "\`\`\`gradle"
+                echo "$USAGE"
+                echo "\`\`\`"
+                echo ""
+              } >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "⚠️ No publication information found" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          
+          echo "${TIP_INFO:+$TIP_INFO}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create GitHub Release
+        if: ${{ steps.determine-version.outputs.is-snapshot == 'false' }}
+        uses: PEXA-AU/github-action-auto-semver@2
+        with:
+          base-version-file: ./version.txt
+          create-release: true

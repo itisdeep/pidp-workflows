@@ -1,0 +1,390 @@
+name: Dependabot Auto-Merge All PR's with Successful Status Check
+
+on:
+  workflow_call:
+    inputs:
+      auto_merge_patch_minor:
+        description: 'Whether to auto-merge patch and minor updates'
+        required: false
+        type: boolean
+        default: true
+      auto_merge_major:
+        description: 'Whether to auto-merge major updates'
+        required: false
+        type: boolean
+        default: false
+      execute_merge:
+        description: 'Whether to execute the actual merge or just approve PRs (for testing)'
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  find-and-merge-dependabot-prs:
+    runs-on: ['arc-build']
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install GitHub CLI
+        run: |
+          if ! command -v gh &> /dev/null; then
+            curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg
+            echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
+            sudo apt-get update && sudo apt-get install -y gh
+          fi
+          gh --version
+
+      - name: Get app token
+        uses: actions/create-github-app-token@v3
+        id: app_token
+        with:
+          app-id: ${{ secrets.AUTOMERGE_APP_ID }}
+          private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
+
+      - name: Find open Dependabot PRs
+        id: find_prs
+        run: |
+          # Find all open PRs from Dependabot with explicit repository
+          PR_LIST=$(gh pr list --repo $GITHUB_REPOSITORY --author "dependabot[bot]" --json number,title,headRefName,updatedAt,statusCheckRollup)
+          
+          # Process the PR list
+          PR_COUNT=$(echo "$PR_LIST" | jq '. | length')
+          echo "Found $PR_COUNT open Dependabot PRs"
+          
+          # Only process if we have PRs
+          echo "PR_LIST<<EOF" >> $GITHUB_ENV
+          echo "$PR_LIST" >> $GITHUB_ENV
+          echo "EOF" >> $GITHUB_ENV
+          
+          echo "pr_count=$PR_COUNT" >> $GITHUB_OUTPUT
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+
+      - name: Process each PR
+        if: steps.find_prs.outputs.pr_count != '0'
+        run: |
+          echo "Processing Dependabot PRs..."
+          
+          # Function to get highest severity update type
+          # Returns: major > minor > patch
+          get_highest_update_type() {
+            local types="$1"
+            if echo "$types" | grep -q "major"; then
+              echo "major"
+            elif echo "$types" | grep -q "minor"; then
+              echo "minor"
+            elif echo "$types" | grep -q "patch"; then
+              echo "patch"
+            else
+              echo ""
+            fi
+          }
+          
+          # Process each PR as a JSON object
+          # Each PR is processed in a subshell to ensure one failure doesn't crash the entire workflow
+          echo "$PR_LIST" | jq -c '.[]' | while read -r PR; do
+            PR_NUMBER=$(echo "$PR" | jq -r '.number')
+            
+            # Wrap entire PR processing in error handling
+            (
+            # Get Dependabot metadata with explicit repository
+            PR_METADATA=$(gh pr view $PR_NUMBER --repo $GITHUB_REPOSITORY --json author,title,body,labels)
+            
+            # Get author information and title
+            AUTHOR=$(echo "$PR_METADATA" | jq -r '.author.login')
+            PR_TITLE=$(echo "$PR_METADATA" | jq -r '.title')
+            
+            echo "Processing PR #$PR_NUMBER: '$PR_TITLE' (Author: $AUTHOR)"
+            
+            # Skip if not from Dependabot - using a more precise check for app/dependabot
+            if [[ "$AUTHOR" != "app/dependabot" && "$AUTHOR" != "dependabot[bot]" ]]; then
+              echo "PR #$PR_NUMBER is not from Dependabot, skipping"
+              exit 0  # Exit subshell to continue to next PR
+            fi
+            
+            # Determine update type from PR title by comparing versions
+            UPDATE_TYPE="unknown"
+            COMPLEX_VERSION=false
+            
+            # Extract update type directly from PR body if available
+            # Dependabot includes metadata in HTML comments or specific formats
+            PR_BODY=$(echo "$PR_METADATA" | jq -r '.body')
+            
+            # Try multiple sources to determine update type
+            # Source 1: Check commit messages for structured dependabot metadata (most reliable for grouped updates)
+            # Fetch all commits and check each one for update-type metadata
+            ALL_COMMIT_MESSAGES=$(gh api repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/commits --jq '.[].commit.message' 2>/dev/null || echo "")
+            
+            if [[ -n "$ALL_COMMIT_MESSAGES" ]]; then
+              # Extract all update-type values from all commit messages (handles grouped dependencies and multiple commits)
+              UPDATE_TYPES_FROM_COMMIT=$(echo "$ALL_COMMIT_MESSAGES" | grep -oE 'update-type:\s*version-update:semver-(major|minor|patch)' | grep -oE '(major|minor|patch)' || true)
+              if [[ -n "$UPDATE_TYPES_FROM_COMMIT" ]]; then
+                HIGHEST_TYPE=$(get_highest_update_type "$UPDATE_TYPES_FROM_COMMIT")
+                if [[ -n "$HIGHEST_TYPE" ]]; then
+                  UPDATE_TYPE="version-update:semver-$HIGHEST_TYPE"
+                  echo "Using update type from commit message(s): $UPDATE_TYPE"
+                fi
+              fi
+            fi
+            
+            # Source 2: Try PR body patterns if commit message didn't have the info
+            if [[ "$UPDATE_TYPE" == "unknown" ]]; then
+              # Pattern 1: Standard dependabot metadata format in body
+              UPDATE_TYPES_FROM_BODY=$(echo "$PR_BODY" | grep -oE 'update-type:\s*version-update:semver-(major|minor|patch)' | grep -oE '(major|minor|patch)' || true)
+              
+              # Pattern 2: Check for "semver-major", "semver-minor", "semver-patch" anywhere in body
+              if [[ -z "$UPDATE_TYPES_FROM_BODY" ]]; then
+                UPDATE_TYPES_FROM_BODY=$(echo "$PR_BODY" | grep -oE 'semver-(major|minor|patch)' | grep -oE '(major|minor|patch)' || true)
+              fi
+              
+              if [[ -n "$UPDATE_TYPES_FROM_BODY" ]]; then
+                HIGHEST_TYPE=$(get_highest_update_type "$UPDATE_TYPES_FROM_BODY")
+                if [[ -n "$HIGHEST_TYPE" ]]; then
+                  UPDATE_TYPE="version-update:semver-$HIGHEST_TYPE"
+                  echo "Using update type from PR body: $UPDATE_TYPE"
+                fi
+              fi
+            fi
+            
+            # Source 3: Parse version numbers from PR body for grouped updates
+            # Look for patterns like "Updates `ruff` from 0.14.8 to 0.14.10"
+            if [[ "$UPDATE_TYPE" == "unknown" ]]; then
+              BODY_VERSIONS=$(echo "$PR_BODY" | grep -oE 'from[[:space:]]+[0-9]+(\.[0-9]+)*[[:space:]]+to[[:space:]]+[0-9]+(\.[0-9]+)*' || true)
+              if [[ -n "$BODY_VERSIONS" ]]; then
+                HIGHEST_FROM_BODY=""
+                while IFS= read -r version_match; do
+                  if [[ "$version_match" =~ from[[:space:]]+([0-9]+(\.[0-9]+)*)[[:space:]]+to[[:space:]]+([0-9]+(\.[0-9]+)*) ]]; then
+                    OLD_VER="${BASH_REMATCH[1]}"
+                    NEW_VER="${BASH_REMATCH[3]}"
+                    
+                    # Parse and pad versions
+                    IFS='.' read -ra OLD_PARTS <<< "$OLD_VER"
+                    IFS='.' read -ra NEW_PARTS <<< "$NEW_VER"
+                    while [[ ${#OLD_PARTS[@]} -lt 3 ]]; do OLD_PARTS+=("0"); done
+                    while [[ ${#NEW_PARTS[@]} -lt 3 ]]; do NEW_PARTS+=("0"); done
+                    
+                    # Determine update type for this version pair
+                    if [[ "${NEW_PARTS[0]}" -gt "${OLD_PARTS[0]}" ]]; then
+                      HIGHEST_FROM_BODY="major"
+                      break  # Major is highest, no need to continue
+                    elif [[ "${NEW_PARTS[0]}" -eq "${OLD_PARTS[0]}" && "${NEW_PARTS[1]}" -gt "${OLD_PARTS[1]}" ]]; then
+                      if [[ "$HIGHEST_FROM_BODY" != "major" ]]; then
+                        HIGHEST_FROM_BODY="minor"
+                      fi
+                    elif [[ "${NEW_PARTS[0]}" -eq "${OLD_PARTS[0]}" && "${NEW_PARTS[1]}" -eq "${OLD_PARTS[1]}" && "${NEW_PARTS[2]}" -gt "${OLD_PARTS[2]}" ]]; then
+                      if [[ -z "$HIGHEST_FROM_BODY" ]]; then
+                        HIGHEST_FROM_BODY="patch"
+                      fi
+                    fi
+                  fi
+                done <<< "$BODY_VERSIONS"
+                
+                if [[ -n "$HIGHEST_FROM_BODY" ]]; then
+                  UPDATE_TYPE="version-update:semver-$HIGHEST_FROM_BODY"
+                  echo "Using update type from PR body version analysis: $UPDATE_TYPE"
+                fi
+              fi
+            fi
+            
+            # Source 4: Extract version numbers from PR title (single dependency updates)
+            if [[ "$UPDATE_TYPE" == "unknown" ]]; then
+              # Pattern supports: "from 5 to 6", "from 1.0 to 2.0", "from 1.0.0 to 2.0.0"
+              if [[ "$PR_TITLE" =~ from[[:space:]]+([0-9]+(\.[0-9]+)*)[[:space:]]+to[[:space:]]+([0-9]+(\.[0-9]+)*) ]]; then
+                OLD_VERSION="${BASH_REMATCH[1]}"
+                NEW_VERSION="${BASH_REMATCH[3]}"
+                
+                echo "Detected version change from title: $OLD_VERSION → $NEW_VERSION"
+                
+                # Extract components for semantic versioning comparison
+                # Pad versions to 3 components (major.minor.patch) for consistent comparison
+                IFS='.' read -ra OLD_COMPONENTS <<< "$OLD_VERSION"
+                IFS='.' read -ra NEW_COMPONENTS <<< "$NEW_VERSION"
+                
+                # Pad with zeros if needed (e.g., "5" becomes "5.0.0")
+                while [[ ${#OLD_COMPONENTS[@]} -lt 3 ]]; do
+                  OLD_COMPONENTS+=("0")
+                done
+                while [[ ${#NEW_COMPONENTS[@]} -lt 3 ]]; do
+                  NEW_COMPONENTS+=("0")
+                done
+                
+                echo "Normalized versions: ${OLD_COMPONENTS[0]}.${OLD_COMPONENTS[1]}.${OLD_COMPONENTS[2]} → ${NEW_COMPONENTS[0]}.${NEW_COMPONENTS[1]}.${NEW_COMPONENTS[2]}"
+                
+                # Compare components to determine update type
+                if [[ "${NEW_COMPONENTS[0]}" -gt "${OLD_COMPONENTS[0]}" ]]; then
+                  UPDATE_TYPE="version-update:semver-major"
+                  echo "Major version update detected: ${OLD_COMPONENTS[0]} → ${NEW_COMPONENTS[0]}"
+                elif [[ "${NEW_COMPONENTS[0]}" -eq "${OLD_COMPONENTS[0]}" && "${NEW_COMPONENTS[1]}" -gt "${OLD_COMPONENTS[1]}" ]]; then
+                  UPDATE_TYPE="version-update:semver-minor"
+                  echo "Minor version update detected: ${OLD_COMPONENTS[0]}.${OLD_COMPONENTS[1]} → ${NEW_COMPONENTS[0]}.${NEW_COMPONENTS[1]}"
+                elif [[ "${NEW_COMPONENTS[0]}" -eq "${OLD_COMPONENTS[0]}" && "${NEW_COMPONENTS[1]}" -eq "${OLD_COMPONENTS[1]}" && "${NEW_COMPONENTS[2]}" -gt "${OLD_COMPONENTS[2]}" ]]; then
+                  UPDATE_TYPE="version-update:semver-patch"
+                  echo "Patch version update detected: ${OLD_COMPONENTS[0]}.${OLD_COMPONENTS[1]}.${OLD_COMPONENTS[2]} → ${NEW_COMPONENTS[0]}.${NEW_COMPONENTS[1]}.${NEW_COMPONENTS[2]}"
+                fi
+              # Check for Docker image hash format (from `hash` to `hash`)
+              elif [[ "$PR_TITLE" =~ from\ \`([a-f0-9]+)\`\ to\ \`([a-f0-9]+)\` ]]; then
+                echo "Docker image hash update detected - requires manual review"
+                COMPLEX_VERSION=true
+                # Add label for manual review
+                gh pr edit $PR_NUMBER --repo $GITHUB_REPOSITORY --add-label requires-manual-review 2>/dev/null || echo "Note: Could not add label (may already exist or label doesn't exist)"
+                gh pr comment $PR_NUMBER --repo $GITHUB_REPOSITORY --body "This PR needs manual review as it updates a Docker image hash." 2>/dev/null || true
+                exit 0  # Exit subshell to continue to next PR
+              fi
+            fi
+            
+            # If we still don't know the update type, try to infer from the PR title
+            if [[ "$UPDATE_TYPE" == "unknown" && "$COMPLEX_VERSION" == "false" ]]; then
+              if [[ "$PR_TITLE" =~ "major" ]]; then
+                UPDATE_TYPE="version-update:semver-major"
+                echo "Inferred major update from PR title"
+              elif [[ "$PR_TITLE" =~ "minor" ]]; then
+                UPDATE_TYPE="version-update:semver-minor"
+                echo "Inferred minor update from PR title"
+              elif [[ "$PR_TITLE" =~ "patch" ]]; then
+                UPDATE_TYPE="version-update:semver-patch"
+                echo "Inferred patch update from PR title"
+              fi
+            fi
+            
+            # Source 5: Security update fallback - check for indirect/transitive dependencies
+            # Security updates often have dependency-type: indirect but no update-type
+            # Default to patch for security fixes (safer to auto-merge)
+            if [[ "$UPDATE_TYPE" == "unknown" && "$COMPLEX_VERSION" == "false" ]]; then
+              IS_SECURITY_UPDATE=false
+              
+              # Check commit messages for dependency-type: indirect (transitive/security updates)
+              if [[ -n "$ALL_COMMIT_MESSAGES" ]]; then
+                if echo "$ALL_COMMIT_MESSAGES" | grep -qE 'dependency-type:\s*(indirect|direct:production|direct:development)'; then
+                  IS_SECURITY_UPDATE=true
+                  echo "Detected dependency metadata without update-type (likely security update)"
+                fi
+              fi
+              
+              # Check PR body for security-related indicators
+              if [[ "$IS_SECURITY_UPDATE" == "false" ]]; then
+                if echo "$PR_BODY" | grep -qiE 'security|CVE-|vulnerability|dependabot.*security'; then
+                  IS_SECURITY_UPDATE=true
+                  echo "Detected security-related keywords in PR body"
+                fi
+              fi
+              
+              if [[ "$IS_SECURITY_UPDATE" == "true" ]]; then
+                # For security updates, default to patch (safest approach for auto-merge)
+                UPDATE_TYPE="version-update:semver-patch"
+                echo "Treating security/indirect dependency update as patch (safe default)"
+              fi
+            fi
+            
+            # Final fallback: If we still can't determine the update type, mark for manual review
+            if [[ "$UPDATE_TYPE" == "unknown" && "$COMPLEX_VERSION" == "false" ]]; then
+              echo "Could not determine update type, marking for manual review"
+              gh pr edit $PR_NUMBER --repo $GITHUB_REPOSITORY --add-label requires-manual-review 2>/dev/null || echo "Note: Could not add label (may already exist or label doesn't exist)"
+              gh pr comment $PR_NUMBER --repo $GITHUB_REPOSITORY --body "This PR needs manual review as the update type could not be determined." 2>/dev/null || true
+              exit 0  # Exit subshell to continue to next PR
+            fi
+            
+            # Get current status checks
+            STATUS_CHECKS=$(gh pr view $PR_NUMBER --repo $GITHUB_REPOSITORY --json statusCheckRollup)
+            TOTAL_CHECKS=$(echo "$STATUS_CHECKS" | jq '.statusCheckRollup | length')
+            
+            # Check if there are any status checks
+            if [[ "$TOTAL_CHECKS" -eq 0 ]]; then
+              echo "No status checks found for PR #$PR_NUMBER, skipping auto-merge"
+              exit 0  # Exit subshell to continue to next PR
+            fi
+            
+            # Check if there's exactly 1 status check AND it's the Prisma Cloud check
+            if [[ "$TOTAL_CHECKS" -eq 1 ]]; then
+              PRISMA_CHECK_NAME=$(echo "$STATUS_CHECKS" | jq -r '.statusCheckRollup[0].context // .statusCheckRollup[0].name // ""')
+              if [[ "$PRISMA_CHECK_NAME" == "Prisma Cloud / Code analysis" ]] || [[ "$PRISMA_CHECK_NAME" == "Prisma Cloud / Code Analysis" ]]; then
+                ONLY_PRISMA_CHECK="true"
+              else
+                ONLY_PRISMA_CHECK="false"
+              fi
+            else
+              ONLY_PRISMA_CHECK="false"
+            fi
+            
+            if [[ "$ONLY_PRISMA_CHECK" == "true" ]]; then
+              echo "PR #$PR_NUMBER only has Prisma Cloud / Code analysis check, skipping auto-merge"
+              gh pr comment $PR_NUMBER --repo $GITHUB_REPOSITORY --body "This PR only has Prisma Cloud / Code analysis check. Additional CI checks are required before auto-merging." 2>/dev/null || true
+              exit 0  # Exit subshell to continue to next PR
+            fi
+            
+            # Calculate failing checks with case-insensitive comparison
+            FAILING_CHECKS=$(echo "$STATUS_CHECKS" | jq '[.statusCheckRollup[] | 
+              if .__typename == "CheckRun" then
+                select((.conclusion | ascii_downcase) != "success" and .conclusion != null and (.conclusion | ascii_downcase) != "skipped")
+              else
+                select((.state | ascii_downcase) != "success")
+              end
+            ] | length')
+            
+            # Calculate pending checks with case-insensitive comparison
+            PENDING_CHECKS=$(echo "$STATUS_CHECKS" | jq '[.statusCheckRollup[] | 
+              if .__typename == "CheckRun" then
+                select((.status | ascii_downcase) != "completed")
+              else
+                select((.state | ascii_downcase) == "pending")
+              end
+            ] | length')
+            
+            # Print a cleaner summary of status checks
+            echo "Status checks summary:"
+            echo "- Total checks: $TOTAL_CHECKS"
+            echo "- Failing checks: $FAILING_CHECKS"
+            echo "- Pending checks: $PENDING_CHECKS"
+            
+            # Check if we should auto-merge based on update type
+            SHOULD_MERGE="false"
+            if [[ "$UPDATE_TYPE" == "version-update:semver-patch" || "$UPDATE_TYPE" == "version-update:semver-minor" ]]; then
+              if [[ "${{ inputs.auto_merge_patch_minor }}" == "true" ]]; then
+                SHOULD_MERGE="true"
+                # Add label
+                gh pr edit $PR_NUMBER --repo $GITHUB_REPOSITORY --add-label dependabot-auto-merge 2>/dev/null || true
+              fi
+            elif [[ "$UPDATE_TYPE" == "version-update:semver-major" ]]; then
+              if [[ "${{ inputs.auto_merge_major }}" == "true" ]]; then
+                SHOULD_MERGE="true"
+                # Add label
+                gh pr edit $PR_NUMBER --repo $GITHUB_REPOSITORY --add-label dependabot-auto-merge 2>/dev/null || true
+              else
+                # Add label for manual review
+                gh pr edit $PR_NUMBER --repo $GITHUB_REPOSITORY --add-label requires-manual-review 2>/dev/null || echo "Note: Could not add label (may already exist or label doesn't exist)"
+                gh pr comment $PR_NUMBER --repo $GITHUB_REPOSITORY --body "This PR needs manual review from the team as it is a major update." 2>/dev/null || true
+              fi
+            fi
+            
+            if [[ "$SHOULD_MERGE" == "true" ]]; then
+              echo "PR #$PR_NUMBER is eligible for auto-merge, checking status..."
+              
+              if [[ "$FAILING_CHECKS" -gt 0 ]]; then
+                echo "PR #$PR_NUMBER has failing checks, skipping auto-merge"
+              elif [[ "$PENDING_CHECKS" -gt 0 ]]; then
+                echo "PR #$PR_NUMBER has pending checks, skipping for now. Will be picked up in next run."
+              else
+                echo "All checks passed for PR #$PR_NUMBER, approving and merging"
+                
+                # Approve PR
+                gh pr review $PR_NUMBER --repo $GITHUB_REPOSITORY --approve --body "Auto-approving this PR as all checks have passed."
+                
+                # Execute merge if the execute_merge parameter is true
+                if [[ "${{ inputs.execute_merge }}" == "true" ]]; then
+                  echo "Merging PR #$PR_NUMBER"
+                  gh pr merge $PR_NUMBER --repo $GITHUB_REPOSITORY --merge --admin --delete-branch
+                  echo "PR #$PR_NUMBER successfully approved and merged"
+                else
+                  echo "PR #$PR_NUMBER successfully approved but not merged (merge disabled via execute_merge parameter)"
+                fi
+              fi
+            else
+              echo "PR #$PR_NUMBER is not eligible for auto-merge, skipping"
+            fi
+            ) || echo "::warning::Error processing PR #$PR_NUMBER - continuing with next PR"
+          done
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          PR_LIST: ${{ env.PR_LIST }}

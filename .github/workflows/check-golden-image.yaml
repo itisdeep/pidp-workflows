@@ -1,0 +1,330 @@
+name: PIDP Check Golden Image Updates
+
+run-name: ${{ github.workflow }}
+
+# This workflow checks if the golden Docker image has been updated
+# and triggers a rebuild to patch the runtime image if necessary.
+
+on:
+  workflow_call:
+    inputs:
+      yaml-path:
+        type: string
+        description: 'Path to the PIDP configuration file'
+        default: "./pidp.yaml"
+      dockerfile-path:
+        type: string
+        description: 'Path to the Dockerfile'
+        default: "./Dockerfile"
+
+jobs:
+  # Validate pidp.yaml and check if automatic runtime image patching is enabled
+  validate-config:
+    name: Validate Configuration
+    runs-on: [arc-build]
+    outputs:
+      enabled: ${{ steps.validate-config.outputs.enabled }}
+    steps:
+      # Checkout repository to access pidp.yaml configuration file
+      - name: Checkout Repo
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Validate pidp.yaml schema and structure using pidp-validate-action
+      - name: Validate and Bootstrap Service
+        id: validate
+        uses: PEXA-AU/pidp-validate-action@v5
+        with:
+          config-file-path: ${{ inputs.yaml-path }}
+
+      # Check if runtime.patch.automatic is enabled in pidp.yaml (defaults to true if not specified)
+      # Possible scenarios:
+      #   1. pidp.yaml exists + automatic: true → Proceed with check
+      #   2. pidp.yaml exists + automatic: false → Skip check (exit 0)
+      #   3. pidp.yaml exists + automatic not set → Default to true, proceed with check
+      #   4. pidp.yaml missing → Proceed with check (manual trigger or missing config)
+      - name: Validate Configuration
+        id: validate-config
+        run: |
+          # Check if pidp.yaml has runtime.patch.automatic configuration
+          if [ -f "${{ inputs.yaml-path }}" ]; then
+            # Install yq if needed
+            if ! command -v yq &> /dev/null; then
+              echo "Installing yq..."
+              mkdir -p "$GITHUB_WORKSPACE/bin"
+              curl -sL https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -o "$GITHUB_WORKSPACE/bin/yq"
+              chmod +x "$GITHUB_WORKSPACE/bin/yq"
+              export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+            fi
+            
+            # Get the enabled value, default to true if not set
+            ENABLED=$(yq eval '.runtime.patch.automatic' ${{ inputs.yaml-path }})
+            
+            # If empty or null, default to true
+            if [ -z "$ENABLED" ] || [ "$ENABLED" = "null" ]; then
+              echo "ℹ️ runtime.patch.automatic not specified, using default: true"
+              ENABLED="true"
+            elif [ "$ENABLED" != "true" ]; then
+              echo "⚠️ runtime.patch.automatic is set to false in pidp.yaml"
+              echo "Skipping golden image check."
+              echo "Set runtime.patch.automatic: true to enable automatic rebuilds."
+              exit 0
+            fi
+            
+            echo "enabled=$ENABLED" >> $GITHUB_OUTPUT
+            echo "✅ Automatic runtime patching is enabled, proceeding with golden image check"
+          else
+            echo "⚠️ Warning: pidp.yaml not found at ${{ inputs.yaml-path }}"
+            echo "Proceeding with check anyway (manual trigger or missing config)"
+            echo "enabled=true" >> $GITHUB_OUTPUT
+          fi
+
+  # Get the latest golden image digest from Docker Hub
+  get-digest:
+    name: Get Golden Image Digest
+    needs: validate-config
+    if: needs.validate-config.outputs.enabled == 'true'
+    # Must be a separate job because reusable workflows can only be called at the job level,
+    # not as steps within a job. This calls get-golden-image-digest.yaml to extract and fetch
+    # the golden image digest from Docker Hub.
+    uses: ./.github/workflows/get-golden-image-digest.yaml
+    with:
+      dockerfile-path: ${{ inputs.dockerfile-path }}
+      strict: true
+
+  # Compare the latest digest with the stored digest in PIDP_GOLDEN_IMAGE_DIGEST variable 
+  compare-digests:
+    name: Compare Digests
+    needs: [validate-config, get-digest]
+    runs-on: [arc-build]
+    outputs:
+      should-rebuild: ${{ steps.compare.outputs.should-rebuild }}
+      current-digest: ${{ steps.compare.outputs.current-digest }}
+      latest-digest: ${{ steps.compare.outputs.latest-digest }}
+    steps:
+      # Compare the stored digest with the latest digest from Docker Hub
+      # Possible scenarios:
+      #   1. Variable exists + digests match → No rebuild needed (up to date)
+      #   2. Variable exists + digests differ → Rebuild needed (golden image updated)
+      #   3. Variable missing (empty) → Rebuild needed (first-time setup or manual deletion)
+      - name: Compare Digests
+        id: compare
+        run: |
+          LATEST_DIGEST="${{ needs.get-digest.outputs.digest }}"
+          STORED_DIGEST="${{ vars.PIDP_GOLDEN_IMAGE_DIGEST }}"
+          
+          if [ -n "$STORED_DIGEST" ]; then
+            echo "ℹ️ Stored digest: $STORED_DIGEST"
+          else
+            echo "⚠️ No stored digest found, will trigger rebuild"
+          fi
+          
+          echo "ℹ️ Latest digest: $LATEST_DIGEST"
+          
+          # Output digests for PR description
+          echo "current-digest=$STORED_DIGEST" >> $GITHUB_OUTPUT
+          echo "latest-digest=$LATEST_DIGEST" >> $GITHUB_OUTPUT
+          
+          # Compare digests
+          if [ "$STORED_DIGEST" != "$LATEST_DIGEST" ]; then
+            echo "Golden image has been updated!"
+            echo "should-rebuild=true" >> $GITHUB_OUTPUT
+          else
+            echo "Golden image is up to date"
+            echo "should-rebuild=false" >> $GITHUB_OUTPUT
+          fi
+
+  # Trigger rebuild of runtime image by creating a PR and merging it to main to trigger CI/CD
+  trigger-rebuild:
+    name: Trigger Rebuild
+    needs: compare-digests
+    if: needs.compare-digests.outputs.should-rebuild == 'true'
+    runs-on: [arc-build]
+    steps:
+      # Generate GitHub App token for authentication (PIDP-CommitPush app)
+      - name: Get app token
+        uses: actions/create-github-app-token@v3
+        id: generate-token
+        with:
+          app-id: ${{ secrets.PIDP_COMMITPUSH_APP_ID }}
+          private-key: ${{ secrets.PIDP_COMMITPUSH_APP_PRIVATE_KEY }}
+
+      # Checkout repository to create branch and commit trigger file
+      - name: Checkout Repo
+        uses: actions/checkout@v6
+        with:
+          token: ${{ steps.generate-token.outputs.token }}
+
+      # Create a new branch with timestamp and add trigger file to initiate CI/CD
+      - name: Create Trigger File and Branch
+        run: |
+          # Create unique branch name
+          TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+          BRANCH_NAME="runtime-image-automated-patching-${TIMESTAMP}"
+          
+          # Create and checkout new branch
+          git checkout -b "$BRANCH_NAME"
+          
+          # Create trigger file
+          mkdir -p .github
+          echo "${TIMESTAMP}" > .github/runtime-image-patching-trigger
+          
+          # Commit changes with timestamp
+          git config user.name "pidp-commitpush[bot]"
+          git config user.email "pidp-commitpush[bot]@users.noreply.github.com"
+          git add .github/runtime-image-patching-trigger
+          git commit -m "chore: trigger runtime image automatic patching [${TIMESTAMP}]"
+          
+          # Push branch
+          git push origin "$BRANCH_NAME"
+          
+          echo "branch-name=$BRANCH_NAME" >> $GITHUB_OUTPUT
+        id: create-branch
+      
+      # Create pull request with golden image update details and add label
+      - name: Create Pull Request
+        uses: actions/github-script@v9
+        id: create-pr
+        with:
+          github-token: ${{ steps.generate-token.outputs.token }}
+          script: |
+            const branchName = '${{ steps.create-branch.outputs.branch-name }}';
+            const currentDigest = '${{ needs.compare-digests.outputs.current-digest }}' || 'none';
+            const latestDigest = '${{ needs.compare-digests.outputs.latest-digest }}';
+            
+            // Ensure label exists
+            try {
+              await github.rest.issues.createLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name: 'runtime-image-automated-patching',
+                description: 'Automated runtime image patching PR',
+                color: '0E8A16'
+              });
+            } catch (error) {
+              // Label already exists, ignore error
+              if (error.status !== 422) throw error;
+            }
+            
+            // Create PR
+            const pr = await github.rest.pulls.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `chore: trigger runtime image automatic patching (${latestDigest})`,
+              body: `Automated PR to trigger runtime image automatic patching due to golden image update.
+
+            **Golden Image Update Detected**
+            - Current digest: \`${currentDigest}\`
+            - Latest digest: \`${latestDigest}\`
+            
+            This PR will be automatically approved and merged once status checks pass.`,
+              base: 'main',
+              head: branchName
+            });
+            
+            // Add label to PR
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.data.number,
+              labels: ['runtime-image-automated-patching']
+            });
+            
+            console.log(`✅ Created PR: ${pr.data.html_url}`);
+            core.setOutput('pr-url', pr.data.html_url);
+            core.setOutput('pr-number', pr.data.number.toString());
+
+      # Generate token for first approval (PIDP-Auto-Merge app)
+      - name: Get First Approval Token
+        uses: actions/create-github-app-token@v3
+        id: approval-token-1
+        with:
+          app-id: ${{ secrets.PIDP_AUTO_MERGE_CLIENT_ID }}
+          private-key: ${{ secrets.PIDP_AUTO_MERGE_PRIVATE_KEY }}
+
+      # Generate token for second approval (PIDP-Auto-Merge-Alt app)
+      - name: Get Second Approval Token
+        uses: actions/create-github-app-token@v3
+        id: approval-token-2
+        with:
+          app-id: ${{ secrets.PIDP_AUTO_MERGE_ALT_CLIENT_ID }}
+          private-key: ${{ secrets.PIDP_AUTO_MERGE_ALT_PRIVATE_KEY }}
+
+      # Provide first automated approval (1/2 required approvals)
+      - name: First Approval
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ steps.approval-token-1.outputs.token }}
+          script: |
+            const prNumber = parseInt('${{ steps.create-pr.outputs.pr-number }}');
+            
+            console.log(`First approval for PR #${prNumber}...`);
+            
+            await github.rest.pulls.createReview({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+              event: 'APPROVE',
+              body: 'Auto-approving golden image rebuild PR (1/2).'
+            });
+            
+            console.log('✅ First approval complete');
+
+      # Provide second automated approval (2/2 required approvals)
+      - name: Second Approval
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ steps.approval-token-2.outputs.token }}
+          script: |
+            const prNumber = parseInt('${{ steps.create-pr.outputs.pr-number }}');
+            
+            console.log(`Second approval for PR #${prNumber}...`);
+            
+            await github.rest.pulls.createReview({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+              event: 'APPROVE',
+              body: 'Auto-approving golden image rebuild PR (2/2).'
+            });
+            
+            console.log('✅ Second approval complete');
+
+      # Enable auto-merge so PR merges automatically once status checks pass
+      - name: Enable Auto-Merge
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ steps.approval-token-1.outputs.token }}
+          script: |
+            const prNumber = parseInt('${{ steps.create-pr.outputs.pr-number }}');
+            
+            console.log(`Enabling auto-merge for PR #${prNumber}...`);
+            
+            // Get PR node_id for GraphQL mutation
+            const pr = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber
+            });
+            
+            // Enable auto-merge using GraphQL mutation
+            await github.graphql(`
+              mutation($pullRequestId: ID!) {
+                enablePullRequestAutoMerge(input: {
+                  pullRequestId: $pullRequestId,
+                  mergeMethod: SQUASH
+                }) {
+                  pullRequest {
+                    autoMergeRequest {
+                      enabledAt
+                    }
+                  }
+                }
+              }
+            `, {
+              pullRequestId: pr.data.node_id
+            });
+            
+            console.log('✅ Auto-merge enabled');
+            console.log('✅ PR will merge automatically once all status checks pass');

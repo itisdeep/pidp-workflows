@@ -1,0 +1,94 @@
+---
+name: Update Golden Image Digest
+
+# Reusable workflow to update the GitHub repository variable that stores the golden image digest.
+#
+# Purpose:
+#   - Updates the PIDP_GOLDEN_IMAGE_DIGEST variable with the latest digest
+#   - Automatically creates the variable if it doesn't exist (self-initializing)
+#   - Uses PIDP-CommitPush GitHub App for authentication (requires variables:write permission)
+#
+# Used by:
+#   - build-*.yaml runtime workflows: After successful build on main branch to record the current digest
+#
+# Why this is needed:
+#   - The digest is used by check-golden-image.yaml to detect when golden images are updated
+#   - Storing in a GitHub Variable keeps git history clean (no commits for tracking data)
+#   - Only updated on main branch after successful builds to ensure consistency
+#   - Self-initializing: No manual variable creation required for first-time setup
+#
+# GitHub App Requirements:
+#   - PIDP_COMMITPUSH_APP_ID secret
+#   - PIDP_COMMITPUSH_APP_PRIVATE_KEY secret
+#   - App must have Variables (read & write) permission
+
+on:
+  workflow_call:
+    inputs:
+      digest:
+        description: 'The golden image digest to store'
+        required: true
+        type: string
+      golden-image:
+        description: 'The golden image reference (empty if not a golden image)'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  update:
+    name: Update Digest Variable
+    runs-on: [arc-build]
+    # Only update digest on main branch after successful build when a golden image was found
+    if: github.ref_name == 'main' && inputs.golden-image != ''
+    steps:
+      # Generate authentication token for the PIDP-CommitPush GitHub App
+      - name: Generate GitHub App Token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.PIDP_COMMITPUSH_APP_ID }}
+          private-key: ${{ secrets.PIDP_COMMITPUSH_APP_PRIVATE_KEY }}
+
+      # Update or create the GitHub repository variable with the latest golden image digest
+      # Possible scenarios:
+      #   1. Variable exists → Updates it with new digest (PATCH request)
+      #   2. Variable doesn't exist (404) → Creates it with digest (POST request)
+      #   3. Other errors → Throws error and fails the workflow
+      - name: Update Golden Image Digest Variable
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const digest = '${{ inputs.digest }}';
+            
+            console.log(`ℹ️ Latest digest: ${digest}`);
+            
+            // Update the GitHub repository variable using direct API call
+            // This variable is used by check-golden-image.yaml to detect updates
+            const response = await github.request('PATCH /repos/{owner}/{repo}/actions/variables/{name}', {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              name: 'PIDP_GOLDEN_IMAGE_DIGEST',
+              value: digest,
+              headers: {
+                'X-GitHub-Api-Version': '2022-11-28'
+              }
+            }).catch(async (error) => {
+              // If variable doesn't exist (404), create it
+              if (error.status === 404) {
+                console.log('Variable does not exist, creating it...');
+                return await github.request('POST /repos/{owner}/{repo}/actions/variables', {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  name: 'PIDP_GOLDEN_IMAGE_DIGEST',
+                  value: digest,
+                  headers: {
+                    'X-GitHub-Api-Version': '2022-11-28'
+                  }
+                });
+              }
+              throw error;
+            });
+            
+            console.log(`✅ Updated GitHub Variable: PIDP_GOLDEN_IMAGE_DIGEST = ${digest}`);

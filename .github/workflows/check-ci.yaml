@@ -1,0 +1,101 @@
+name: Check CI Status
+# Verifies that the CI workflow succeeded for the commit triggering this workflow (context.sha) before allowing CD to proceed
+on:
+  workflow_call:
+    inputs:
+      ci-workflow-name:
+        type: string
+        description: 'Exact name of the CI workflow to check. If not set, the check-ci workflow selects the first active workflow whose name includes "CI", excluding this workflow and other CD workflows.'
+        default: ''
+
+jobs:
+  check-ci:
+    name: Verify CI Success
+    runs-on: [arc-build]
+    steps:
+      - name: Check CI Workflow Status
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const ciWorkflowName = '${{ inputs.ci-workflow-name }}';
+
+            let workflows;
+            try {
+              workflows = await github.paginate(github.rest.actions.listRepoWorkflows, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                per_page: 100,
+              }, (response) => response.data);
+            } catch (e) {
+              core.setFailed(
+                `Failed to list workflows (${e.status || 'unknown'}). ` +
+                'Ensure the caller workflow has "actions: read" in its permissions block.'
+              );
+              return;
+            }
+
+            const excludePatterns = ['Check CI Status', 'CD'];
+
+            const ciWorkflow = ciWorkflowName
+              ? workflows.find(w => w.name === ciWorkflowName && w.state === 'active')
+              : workflows.find(w =>
+                  w.name.includes('CI') &&
+                  w.state === 'active' &&
+                  !excludePatterns.some(p => w.name.includes(p))
+                );
+
+            if (!ciWorkflow) {
+              core.setFailed(ciWorkflowName
+                ? `No active CI workflow found with name "${ciWorkflowName}".`
+                : 'No active CI workflow found in repository. Set ci-workflow-name input to specify explicitly.');
+              return;
+            }
+
+            core.info(`Found CI workflow: "${ciWorkflow.name}" (id: ${ciWorkflow.id})`);
+
+            let runs;
+            try {
+              const response = await github.rest.actions.listWorkflowRuns({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                workflow_id: ciWorkflow.id,
+                head_sha: context.sha,
+                per_page: 1,
+              });
+              runs = response.data;
+            } catch (e) {
+              core.setFailed(
+                `Failed to list workflow runs (${e.status || 'unknown'}). ` +
+                'Ensure the caller workflow has "actions: read" in its permissions block.'
+              );
+              return;
+            }
+
+            if (runs.workflow_runs.length === 0) {
+              core.setFailed(
+                `No CI runs found for commit ${context.sha}. Please run CI first.`
+              );
+              return;
+            }
+
+            const latest = runs.workflow_runs[0];
+
+            if (latest.status !== 'completed') {
+              core.setFailed(
+                `CI is currently "${latest.status}". Please wait for it to complete.\n` +
+                `Run URL: ${latest.html_url}`
+              );
+              return;
+            }
+
+            if (latest.conclusion !== 'success') {
+              core.setFailed(
+                `CI must succeed before CD can proceed.\n` +
+                `Latest CI run conclusion: ${latest.conclusion}\n` +
+                `Run URL: ${latest.html_url}`
+              );
+              return;
+            }
+
+            core.info(`✅ CI succeeded (commit: ${latest.head_sha})`);
+            core.info(`Run URL: ${latest.html_url}`);

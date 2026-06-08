@@ -1,0 +1,76 @@
+name: Dependabot auto-merge
+on:
+  workflow_call:
+jobs:
+  dependabot:
+    runs-on: ['arc-build']
+    if: ${{ github.actor == 'dependabot[bot]' }}
+    steps:
+      - name: Install GitHub CLI
+        run: |
+          if ! command -v gh &> /dev/null; then
+            curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg
+            echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
+            sudo apt-get update && sudo apt-get install -y gh
+          fi
+          gh --version
+
+      - name: Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v3
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Print metadata
+        run: |
+          {
+          echo "### Metadata of changes made by Dependabot :github:"
+          echo "| Key        | Value       |"
+          echo "| ---------- | ----------- |"
+          echo "| new-version    | ${{ steps.metadata.outputs.new-version }} |"
+          echo "| previous-version    | ${{ steps.metadata.outputs.previous-version }} |"
+          echo "| dependency-names    | ${{ steps.metadata.outputs.dependency-names }} |"
+          echo "| dependency-type    | ${{ steps.metadata.outputs.dependency-type }} |"
+          echo "| update-type    | ${{ steps.metadata.outputs.update-type }} |"
+          echo "| package-ecosystem | ${{ steps.metadata.outputs.package-ecosystem }} |"
+          echo "| directory  | ${{ steps.metadata.outputs.directory }} |"
+          echo "| target branch  | ${{ steps.metadata.outputs.target-branch }} |"
+          echo "| dependency-group     | ${{ steps.metadata.outputs.dependency-group }} |"
+          } >> $GITHUB_STEP_SUMMARY
+      - name: Print the highest semver change being made by this PR 
+        run: echo "${{ steps.metadata.outputs.update-type }}"
+      - name: Add a label to the pull request
+        if: ${{ steps.metadata.outputs.update-type == 'version-update:semver-patch' || steps.metadata.outputs.update-type == 'version-update:semver-minor' }}
+        run: gh pr edit $PR_URL --add-label dependabot-auto-merge
+        env:
+          PR_URL: ${{github.event.pull_request.html_url}}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Add a label to the pull request if it is a major update
+        if: ${{ steps.metadata.outputs.update-type == 'version-update:semver-major' }}
+        run: gh pr edit $PR_URL --add-label requires-manual-review
+        env:
+          PR_URL: ${{github.event.pull_request.html_url}}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Add a comment to the pull request for major updates
+        if: ${{ steps.metadata.outputs.update-type == 'version-update:semver-major' }}
+        run: gh pr comment $PR_URL --body "This PR needs manual review from the team as it is a major update."  
+        env:
+          PR_URL: ${{github.event.pull_request.html_url}}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Get app token
+        uses: actions/create-github-app-token@v3
+        id: app_token
+        with:
+          app-id: ${{ secrets.AUTOMERGE_APP_ID }}
+          private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
+      - name: Enable auto-merge for patch and minor updates
+        if: ${{ steps.metadata.outputs.update-type == 'version-update:semver-patch' || steps.metadata.outputs.update-type == 'version-update:semver-minor' }}
+        run: gh pr merge --auto --merge "$PR_URL"
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          PR_URL: ${{github.event.pull_request.html_url}}
+      - name: Approve patch and minor updates
+        if: ${{ steps.metadata.outputs.update-type == 'version-update:semver-patch' || steps.metadata.outputs.update-type == 'version-update:semver-minor' }}
+        run: gh pr review $PR_URL --approve --body "Auto-approving this PR as it is a patch or minor update."
+        env:
+          PR_URL: ${{github.event.pull_request.html_url}}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
