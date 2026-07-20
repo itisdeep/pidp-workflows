@@ -12,7 +12,7 @@
       steps:
         # Check out the repository code
         - name: Checkout Repository
-          uses: actions/checkout@v6
+          uses: actions/checkout@v7
 
         # Generate semantic version number and create release
         - name: Generate New Version
