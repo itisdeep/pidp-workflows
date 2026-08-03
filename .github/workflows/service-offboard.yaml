@@ -29,7 +29,7 @@ jobs:
       is-in-map: ${{ steps.set-cluster.outputs.is-in-map }}
     steps:
       - name: Checkout Repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 

@@ -46,11 +46,11 @@ jobs:
     runs-on: ['arc-build']
     steps:
       - name: Checkout Repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Run BridgeCrew
-        uses: bridgecrewio/checkov-action@v12
+        uses: bridgecrewio/checkov-action@v12.3114.0
         with:
           soft_fail: true
           skip_check: CKV_DOCKER_2,CKV_DOCKER_3,CKV_OPENAPI_21
@@ -64,7 +64,7 @@ jobs:
       runner-label: ${{ steps.validate.outputs.runner-label }}
     steps:
       - name: Checkout Repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Validate and Resolve Runner
@@ -87,7 +87,7 @@ jobs:
       service-type: ${{ fromJson(steps.validate.outputs.config).type }}
     steps:
       - name: Checkout Repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.head_ref || github.ref_name }}
           fetch-depth: 0
@@ -100,7 +100,7 @@ jobs:
           config-file-path: ${{ inputs.yaml-path }}
 
       - name: Setup Node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
 
