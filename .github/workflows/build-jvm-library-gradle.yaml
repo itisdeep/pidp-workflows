@@ -13,7 +13,7 @@ jobs:
     runs-on: [ arc-build ]
     steps:
       - name: Checkout Repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Run SCA and upload to Prisma Cloud (parallel, non-blocking)
@@ -32,7 +32,7 @@ jobs:
       runner-label: ${{ steps.validate.outputs.runner-label }}
     steps:
       - name: Checkout Repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Validate and Resolve Runner
@@ -48,7 +48,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout Repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.head_ref || github.ref_name }}
           fetch-depth: 0
@@ -71,7 +71,7 @@ jobs:
           config-file-path: ${{ inputs.yaml-path }}
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: 'corretto'
           java-version: '21'
